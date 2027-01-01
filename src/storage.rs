@@ -326,7 +326,7 @@ pub fn scan(root: &Path) -> Result<StorageReport> {
 
     // Largest candidate sizes first makes the bounded hashing budget useful.
     let mut buckets: Vec<_> = sizes.into_iter().filter(|(_, v)| v.len() > 1).collect();
-    buckets.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    buckets.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
     for (bytes, mut candidates) in buckets {
         candidates.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let mut hashes: HashMap<blake3::Hash, Vec<Candidate>> = HashMap::new();
