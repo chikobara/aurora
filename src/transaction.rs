@@ -330,7 +330,7 @@ fn validate_pairs(args: &[String]) -> Result<Versions> {
         "Invalid package list"
     );
     let mut result = Versions::new();
-    for pair in args.chunks_exact(2) {
+    for pair in args.as_chunks::<2>().0 {
         ensure!(
             valid(&pair[0])
                 && !pair[1].is_empty()

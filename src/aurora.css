@@ -192,3 +192,54 @@
 .aurora-app spinner { color: #a6f6ff; }
 .aurora-app .list-panel { background: #302956; }
 .aurora-app .error, .aurora-app .notice { background: #49304a; }
+
+/* Readable surfaces keep dense review information distinct from the aurora. */
+.aurora-app .panel, .aurora-app .list-panel {
+  background-color: #302956;
+  border-color: rgba(224, 214, 255, 0.34);
+}
+.aurora-app .panel {
+  background-image: linear-gradient(140deg, rgba(168, 151, 255, 0.15), rgba(90, 75, 145, 0.08) 65%);
+}
+.aurora-app .stat-card { padding: 12px 14px; }
+.aurora-app .stat-value { font-size: 21px; font-weight: 750; color: #ffffff; }
+.aurora-app .path-heading { font-size: 18px; font-weight: 700; }
+.aurora-app .data-path { color: #eeeaff; }
+.aurora-app .data-row {
+  padding: 11px 14px;
+  min-height: 34px;
+}
+.aurora-app .data-row + .data-row { border-top: 1px solid rgba(218, 209, 255, 0.19); }
+.aurora-app .rail-hint { color: #c9c4e7; font-size: 11px; }
+.aurora-app .stage { padding: 0 17px 20px 17px; }
+.aurora-app .topbar { padding: 0 17px; }
+.aurora-app dropdown button {
+  background-color: #39305f;
+  border: 1px solid rgba(224, 214, 255, 0.35);
+  border-radius: 12px;
+  padding: 6px 10px;
+}
+.aurora-app.solid .panel { background-color: #30294e; background-image: none; }
+.aurora-app.reduced-motion * { transition: none; animation: none; }
+.aurora-app .notice label { color: #ffe4d1; }
+.aurora-app .data-row .badge { margin: 2px 0; }
+.aurora-app .evidence { font-size: 13px; }
+.aurora-app button.destructive {
+  background-image: linear-gradient(180deg, #ffb1b8, #e87586);
+  border-color: #ffd2d4;
+  color: #381321;
+}
+.aurora-app button.destructive label { color: #381321; }
+.aurora-app button.maintenance-link {
+  background-color: #302956;
+  background-image: linear-gradient(140deg, rgba(168, 151, 255, 0.15), rgba(90, 75, 145, 0.08) 65%);
+  border: 1px solid rgba(224, 214, 255, 0.34);
+  border-radius: 15px;
+  padding: 12px 15px;
+}
+.aurora-app button.maintenance-link:hover { background-color: #403566; }
+.aurora-app .maintenance-entry {
+  border-top: 1px solid rgba(218, 209, 255, 0.19);
+  padding: 10px 0;
+}
+.aurora-app expander > title { color: #e2d9ff; }

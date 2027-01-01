@@ -16,7 +16,7 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
       - if: matrix.mode == 'desktop'
-        run: sudo apt-get install -y libgtk-4-dev
+        run: sudo apt-get install -y libgtk-4-dev xvfb xauth xdotool dbus-daemon
       - run: cargo fmt --check
       - name: Build, lint and test
         env:
@@ -27,3 +27,6 @@ jobs:
           cargo build --bins --locked "${features[@]}"
           cargo clippy --locked --all-targets "${features[@]}" -- -D warnings
           cargo test --locked "${features[@]}"
+      - name: Navigate the GTK demo at two window sizes
+        if: matrix.mode == 'desktop'
+        run: dbus-run-session -- xvfb-run -a bash tests/desktop.sh
