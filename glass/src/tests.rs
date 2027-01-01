@@ -1,0 +1,141 @@
+use super::*;
+use rust_glass::{headless::Headless, input::Event};
+
+fn click(h: &mut Headless, a: &mut Aurora, x: f32, y: f32) {
+    for evt in [
+        Event::PointerMoved(vec2(x, y)),
+        Event::PointerDown,
+        Event::PointerUp,
+    ] {
+        h.step(a, 1. / 60., &[evt]);
+    }
+}
+fn capture(h: &mut Headless, a: &mut Aurora, name: &str) {
+    h.settle(a, 0.65);
+    image::save_buffer(
+        format!("target/{name}.png"),
+        &h.pixels(),
+        1120,
+        760,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+}
+#[test]
+#[ignore = "requires Vulkan"]
+fn render_demo() {
+    let mut a = Aurora::new(true);
+    let mut h = Headless::new(1120, 760, 1.).unwrap();
+    println!("{}", h.describe());
+    a.setup(&mut h.ctx);
+    capture(&mut h, &mut a, "overview");
+    click(&mut h, &mut a, 150., 385.);
+    assert!(a.pending.is_some());
+    for _ in 0..50 {
+        h.step(&mut a, 0.04, &[]);
+    }
+    assert!(a.scan.is_some());
+    capture(&mut h, &mut a, "results");
+    click(&mut h, &mut a, 205., 600.);
+    assert_eq!(a.tab, 1);
+    capture(&mut h, &mut a, "packages");
+    click(&mut h, &mut a, 220., 342.);
+    assert_eq!(a.detail, Some(1));
+    click(&mut h, &mut a, 900., 136.);
+    assert!(a.orphans);
+    click(&mut h, &mut a, 546., 136.);
+    h.step(&mut a, 0.05, &[Event::Text("lib".into())]);
+    assert_eq!(a.query, "lib");
+    click(&mut h, &mut a, 599., 50.);
+    assert!(!a.orphans && a.query.is_empty());
+    assert_eq!(a.tab, 2);
+    capture(&mut h, &mut a, "caches");
+    click(&mut h, &mut a, 675., 50.);
+    assert_eq!(a.tab, 3);
+    capture(&mut h, &mut a, "data");
+}
+
+#[test]
+#[ignore = "reads the current machine, without changing settings"]
+fn live_inventory() {
+    let s = data::scan(false).unwrap();
+    assert!(!s.packages.packages.is_empty());
+    let groups = review::index(&s);
+    assert_eq!(s.packages.packages.len(), groups[0].len());
+    println!(
+        "{} packages, {} cache locations, {} app data candidates, {} warnings",
+        groups[0].len(),
+        groups[1].len(),
+        groups[2].len(),
+        s.warnings.len()
+    );
+}
+
+#[test]
+#[ignore = "records a synthetic walkthrough using Vulkan and ffmpeg"]
+fn record_demo() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut a = Aurora::new(true);
+    let mut h = Headless::new(1120, 760, 1.).unwrap();
+    a.setup(&mut h.ctx);
+    h.settle(&mut a, 0.6);
+    let mut movie = Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-video_size",
+            "1120x760",
+            "-framerate",
+            "30",
+            "-i",
+            "pipe:0",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "17",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "target/checkup.mp4",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = movie.stdin.take().unwrap();
+    for frame in 0..270 {
+        let input = match frame {
+            22 => vec![Event::PointerMoved(vec2(151., 385.))],
+            101 => vec![Event::PointerMoved(vec2(204., 586.))],
+            145 => vec![Event::PointerMoved(vec2(901., 136.))],
+            182 => vec![Event::PointerMoved(vec2(600., 51.))],
+            224 => vec![Event::PointerMoved(vec2(445., 51.))],
+            27 | 113 | 152 | 187 | 230 => vec![Event::PointerDown],
+            31 | 117 | 157 | 192 | 234 => vec![Event::PointerUp],
+            _ => vec![],
+        };
+        h.step(&mut a, 1. / 30., &input);
+        if frame == 130 {
+            assert_eq!(a.tab, 1);
+        }
+        if frame == 168 {
+            assert!(a.orphans);
+        }
+        if frame == 206 {
+            assert_eq!(a.tab, 2);
+        }
+        pipe.write_all(&h.pixels()).unwrap();
+    }
+    drop(pipe);
+    assert!(movie.wait().unwrap().success());
+    assert_eq!(a.tab, 0);
+}

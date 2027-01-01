@@ -1,0 +1,16 @@
+[package]
+name = "aurora-glass"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[dependencies]
+aurora = { package = "aurora-maintenance", path = ".." }
+rust-glass = "=0.5.1"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.dev]
+debug = 0

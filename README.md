@@ -12,6 +12,14 @@ Choose **Scan** or press **Ctrl+Enter** on Overview to check packages, dependenc
 
 ![Aurora’s review cards showing sample results](docs/findings.png)
 
+## Try the rust-glass preview
+
+[Aurora Glass](glass/README.md) is a separate, read-only Vulkan frontend with a floating tab bar and side-by-side evidence review. [Watch the demo](docs/glass-checkup.mp4) or launch the sample inventory.
+
+```sh
+cargo run --locked --manifest-path glass/Cargo.toml -- --demo
+```
+
 ## Build and run
 
 Use Rust 1.91 or later, Cargo, a C toolchain, pkg-config and SQLite development files. The desktop app needs GTK 4.8 or later and a graphical session. Shared scans use the user session bus.
