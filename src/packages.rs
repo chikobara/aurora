@@ -131,7 +131,7 @@ fn category(name: &str) -> &'static str {
     }
 }
 
-fn system_component(name: &str) -> bool {
+pub(crate) fn system_component(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     let exact = [
         "linux",
@@ -365,6 +365,35 @@ fn dpkg_packages(output: &str, manual: Option<&HashSet<String>>) -> Vec<Package>
         .collect()
 }
 
+// APT simulation reports the exact packages it would remove locally.
+fn apt_removals(output: &str) -> HashSet<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next()? == "Remv")
+                .then(|| words.next().map(str::to_owned))
+                .flatten()
+        })
+        .collect()
+}
+
+fn mark_apt_removals(packages: &mut [Package], removals: &HashSet<String>) {
+    let mut counts = HashMap::new();
+    for p in packages.iter() {
+        *counts
+            .entry(p.name.split(':').next().unwrap_or(&p.name).to_owned())
+            .or_insert(0usize) += 1;
+    }
+    for p in packages {
+        let base = p.name.split(':').next().unwrap_or(&p.name);
+        if removals.contains(&p.name) || (counts.get(base) == Some(&1) && removals.contains(base)) {
+            p.orphan = true;
+            p.reason.push_str("; listed by APT simulated autoremove");
+        }
+    }
+}
+
 fn scan_dpkg(report: &mut Report) {
     let out = Command::new("/usr/bin/dpkg-query")
         .args([
@@ -406,10 +435,21 @@ fn scan_dpkg(report: &mut Report) {
             .warnings
             .push("APT manual marks unavailable; explicit status is unknown".into());
     }
-    report.packages.extend(dpkg_packages(
-        &String::from_utf8_lossy(&out.stdout),
-        manual.as_ref(),
-    ));
+    let mut packages = dpkg_packages(&String::from_utf8_lossy(&out.stdout), manual.as_ref());
+    match Command::new("/usr/bin/apt-get")
+        .args(["-s", "-o", "Debug::NoLocking=1", "autoremove"])
+        .env("LC_ALL", "C")
+        .output()
+    {
+        Ok(o) if o.status.success() => mark_apt_removals(
+            &mut packages,
+            &apt_removals(&String::from_utf8_lossy(&o.stdout)),
+        ),
+        _ => report
+            .warnings
+            .push("APT simulated autoremove unavailable; unused status unknown".into()),
+    }
+    report.packages.extend(packages);
 }
 
 // RPM reports installed size in bytes. DNF user marks are optional. No RPM
@@ -499,10 +539,43 @@ fn scan_dnf(report: &mut Report) {
             .warnings
             .push("DNF user-installed marks unavailable; explicit status is unknown".into());
     }
-    report.packages.extend(rpm_packages(
-        &String::from_utf8_lossy(&out.stdout),
-        marks.as_ref(),
-    ));
+    let mut packages = rpm_packages(&String::from_utf8_lossy(&out.stdout), marks.as_ref());
+    // Query only the local cache. DNF versions without --unneeded remain unknown.
+    let unneeded = Command::new("/usr/bin/dnf")
+        .args([
+            "-C",
+            "repoquery",
+            "--installed",
+            "--unneeded",
+            "--qf",
+            "%{name}.%{arch}",
+        ])
+        .env("LC_ALL", "C")
+        .output()
+        .ok()
+        .filter(|o| o.status.success());
+    if let Some(output) = unneeded {
+        let names: HashSet<_> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        // Multiple installed versions share a name and architecture.
+        let mut counts = HashMap::new();
+        for p in &packages {
+            *counts.entry(p.name.clone()).or_insert(0usize) += 1;
+        }
+        for p in &mut packages {
+            if names.contains(&p.name) && counts.get(&p.name) == Some(&1) {
+                p.orphan = true;
+                p.reason.push_str("; listed by DNF repoquery --unneeded");
+            }
+        }
+    } else {
+        report
+            .warnings
+            .push("DNF unneeded query unavailable; unused status unknown".into());
+    }
+    report.packages.extend(packages);
 }
 
 // Flatpak list renders sizes rounded for display. Store the displayed estimate.
@@ -541,25 +614,141 @@ fn flatpak_packages(output: &str) -> Vec<Package> {
 }
 
 fn scan_flatpak(report: &mut Report) {
-    match Command::new("/usr/bin/flatpak")
-        .args([
-            "list",
-            "--app",
-            "--columns=application,version,size,installation",
-        ])
+    for (flag, runtime) in [("--app", false), ("--runtime", true)] {
+        match Command::new("/usr/bin/flatpak")
+            .args([
+                "list",
+                flag,
+                "--columns=application,version,size,installation",
+            ])
+            .env("LC_ALL", "C")
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                let mut packages = flatpak_packages(&String::from_utf8_lossy(&o.stdout));
+                if runtime {
+                    for p in &mut packages {
+                        p.source = "flatpak-runtime".into();
+                        p.category = "System components".into();
+                        p.protected = true;
+                        p.reason.push_str("; runtime usage unverified");
+                    }
+                }
+                report.packages.extend(packages);
+            }
+            Ok(_) => report
+                .warnings
+                .push("Flatpak inventory query failed".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                report
+                    .warnings
+                    .push(format!("Cannot query Flatpak inventory: {e}"));
+                return;
+            }
+        }
+    }
+}
+
+fn snap_packages(output: &str) -> Vec<Package> {
+    output
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let name = words.next()?.to_owned();
+            let version = words.next()?.to_owned();
+            if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return None;
+            }
+            let protected = name == "snapd"
+                || name == "core"
+                || name.starts_with("core")
+                || name.starts_with("bare");
+            Some(Package {
+                category: if protected {
+                    "System components".into()
+                } else {
+                    category(&name).into()
+                },
+                name,
+                version,
+                source: "snap".into(),
+                protected,
+                reason: "Snap list; installed size and install reason unavailable".into(),
+                ..Package::default()
+            })
+        })
+        .collect()
+}
+
+fn scan_snap(report: &mut Report) {
+    match Command::new("/usr/bin/snap")
+        .arg("list")
         .env("LC_ALL", "C")
         .output()
     {
         Ok(o) if o.status.success() => report
             .packages
-            .extend(flatpak_packages(&String::from_utf8_lossy(&o.stdout))),
-        Ok(_) => report
-            .warnings
-            .push("Flatpak inventory query failed".into()),
+            .extend(snap_packages(&String::from_utf8_lossy(&o.stdout))),
+        Ok(_) => report.warnings.push("Snap inventory unavailable".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => report
-            .warnings
-            .push(format!("Cannot query Flatpak inventory: {e}")),
+        Err(e) => report.warnings.push(format!("Cannot query Snap: {e}")),
+    }
+}
+
+// Review only regular top-level files. Never execute or inspect AppImage code.
+fn appimages(dir: &Path, label: &str, warnings: &mut Vec<String>) -> Vec<Package> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(_) => {
+            warnings.push(format!("Cannot read {label} for AppImage review"));
+            return Vec::new();
+        }
+    };
+    let mut packages = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if index >= 512 {
+            warnings.push(format!("{label} review limited to 512 entries"));
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.to_ascii_lowercase().ends_with(".appimage") {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        packages.push(Package {
+            name: format!("{label}/{name}"),
+            version: String::new(),
+            size: metadata.len(),
+            source: "appimage".into(),
+            category: "General applications".into(),
+            reason: "Top-level AppImage file; version and usage unverified".into(),
+            ..Package::default()
+        });
+    }
+    packages
+}
+
+pub fn source_detail(p: &Package) -> String {
+    match p.source.as_str() {
+        "flatpak-runtime" => "Flatpak runtime, usage unverified".into(),
+        "appimage" => "Local AppImage file, version unverified".into(),
+        "snap" => "Snap installed package".into(),
+        "dnf" => "RPM package, DNF inventory".into(),
+        "dpkg" => "Debian package, APT inventory".into(),
+        "pacman" => "Pacman local package".into(),
+        "flatpak" => "Flatpak application".into(),
+        _ => p.source.clone(),
     }
 }
 
@@ -581,6 +770,20 @@ pub fn scan() -> Result<Report> {
         scan_dnf(&mut report);
     }
     scan_flatpak(&mut report);
+    scan_snap(&mut report);
+    if let Some(home) = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        for (dir, label) in [
+            (home.join("Applications"), "~/Applications"),
+            (home.join(".local/bin"), "~/.local/bin"),
+        ] {
+            report
+                .packages
+                .extend(appimages(&dir, label, &mut report.warnings));
+        }
+    }
     if !pacman.exists() && !dpkg.exists() && !rpm && report.packages.is_empty() {
         report
             .warnings
@@ -689,6 +892,38 @@ mod tests {
         assert_eq!(display_size("2 MiB"), Some(2_097_152));
         assert_eq!(display_size("unknown"), None);
     }
+    #[test]
+    fn apt_simulation_requires_exact_or_unique_names() {
+        let mut packages = dpkg_packages(
+            "foo:amd64\t1\t1\tinstalled\nfoo:i386\t1\t1\tinstalled\nbar\t1\t1\tinstalled\n",
+            None,
+        );
+        let removals = apt_removals("Remv foo [1]\nRemv bar [1]\nInst baz [1]\n");
+        mark_apt_removals(&mut packages, &removals);
+        assert!(!packages[0].orphan && !packages[1].orphan);
+        assert!(packages[2].orphan);
+    }
+
+    #[test]
+    fn snap_and_appimage_review_is_conservative() {
+        let snaps = snap_packages(
+            "Name Version Rev Tracking Publisher Notes\ncore22 1 1 stable x base\nfirefox 2 2 stable x -\n",
+        );
+        assert_eq!(snaps.len(), 2);
+        assert!(snaps[0].protected);
+        assert!(!snaps[1].orphan);
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("test.AppImage"), b"not executed").unwrap();
+        fs::write(tmp.path().join("ignore.txt"), b"ignored").unwrap();
+        fs::create_dir(tmp.path().join("dir.AppImage")).unwrap();
+        std::os::unix::fs::symlink("test.AppImage", tmp.path().join("link.AppImage")).unwrap();
+        let found = appimages(tmp.path(), "~/Applications", &mut Vec::new());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].size, 12);
+        assert!(found[0].version.is_empty());
+        assert!(!found[0].orphan);
+    }
+
     #[test]
     fn classification_and_demo() {
         assert_eq!(category("mesa"), "System components");

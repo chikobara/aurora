@@ -66,7 +66,13 @@ pub fn metrics() -> (f64, f64, f64) {
         total,
     )
 }
+pub mod cache;
+pub mod cleanup;
 pub mod commands;
 pub mod history;
 pub mod leftovers;
+pub mod performance;
+pub mod photos;
+pub mod preferences;
+pub mod transaction;
 pub mod usage;

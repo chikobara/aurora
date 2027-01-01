@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn directory(key: &str, default: &str) -> Result<PathBuf> {
+pub(crate) fn directory(key: &str, default: &str) -> Result<PathBuf> {
     let base = env::var_os(key)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -28,6 +28,10 @@ struct Rules {
     snooze_until: std::collections::BTreeMap<String, u64>,
 }
 
+pub(crate) fn validate_rules(s: &str) -> Result<()> {
+    toml::from_str::<Rules>(s)?;
+    Ok(())
+}
 fn read_rules(path: &Path) -> Result<Rules> {
     match fs::read_to_string(path) {
         Ok(text) => {

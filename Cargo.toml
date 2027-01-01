@@ -28,10 +28,12 @@ rusqlite = "0.37"
 zbus = "5.12"
 gtk = { version = "0.10", package = "gtk4", optional = true, features = ["v4_8"] }
 blake3 = "1"
+libc = "0.2"
+image = {version = "0.25", default-features = false, features = ["png","jpeg"]}
+toml_edit = "0.25"
+tempfile = "3"
 clap = {version = "4.5", features = ["derive"]}
 
-[dev-dependencies]
-tempfile = "3"
 
 [profile.dev]
 debug = 0

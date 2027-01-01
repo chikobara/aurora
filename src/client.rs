@@ -52,3 +52,7 @@ pub fn latest() -> Result<Report> {
 pub fn status() -> Result<String> {
     request("Status")
 }
+
+pub fn monitoring() -> Result<String> {
+    request("Monitoring")
+}

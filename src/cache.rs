@@ -1,0 +1,345 @@
+//! Read-only review of known cache locations. Sizes are logical file bytes.
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use std::collections::HashSet;
+use std::ffi::{CString, OsStr};
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+
+const MAX_ENTRIES: usize = 100_000;
+const MAX_DEPTH: usize = 16;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CacheEntry {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct CacheReport {
+    pub entries: Vec<CacheEntry>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Cache,
+    Pacman,
+    Deb,
+    Rpm,
+}
+
+impl Kind {
+    fn accepts(self, name: &OsStr) -> bool {
+        let n = name.to_string_lossy();
+        match self {
+            Self::Cache => true,
+            Self::Pacman => [
+                ".pkg.tar",
+                ".pkg.tar.zst",
+                ".pkg.tar.xz",
+                ".pkg.tar.gz",
+                ".pkg.tar.bz2",
+                ".pkg.tar.lz4",
+            ]
+            .iter()
+            .any(|suffix| n.ends_with(suffix)),
+            Self::Deb => n.ends_with(".deb"),
+            Self::Rpm => n.ends_with(".rpm"),
+        }
+    }
+}
+
+fn fd(raw: libc::c_int) -> std::io::Result<OwnedFd> {
+    if raw < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+}
+
+fn open_at(parent: &OwnedFd, name: &OsStr, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+    let name = CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    fd(unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    })
+}
+
+// Walk every component without following symlinks, including ancestors.
+fn open_dir(path: &Path) -> Result<OwnedFd> {
+    if !path.is_absolute() {
+        bail!("absolute cache path required");
+    }
+    let slash = c"/";
+    let mut dir = fd(unsafe {
+        libc::open(
+            slash.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    })?;
+    for part in path.components() {
+        match part {
+            Component::RootDir => (),
+            Component::Normal(name) => {
+                dir = open_at(&dir, name, libc::O_RDONLY | libc::O_DIRECTORY)?
+            }
+            _ => bail!("non-canonical cache path"),
+        }
+    }
+    Ok(dir)
+}
+
+#[derive(Default)]
+struct Walk {
+    seen: HashSet<(u64, u64)>,
+    visited: usize,
+    limited: bool,
+    errors: usize,
+}
+
+impl Walk {
+    fn directory(&mut self, dir: &OwnedFd, device: u64, depth: usize, kind: Kind) -> Result<u64> {
+        if depth > MAX_DEPTH {
+            self.limited = true;
+            return Ok(0);
+        }
+        let mut bytes = 0u64;
+        // The proc fd link points to the already-open directory, not an
+        // attacker-controlled path. Children are opened relative to its fd.
+        let entries = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+        for entry in entries {
+            if self.visited >= MAX_ENTRIES {
+                self.limited = true;
+                break;
+            }
+            self.visited += 1;
+            let name = match entry {
+                Ok(e) => e.file_name(),
+                Err(_) => {
+                    self.errors += 1;
+                    continue;
+                }
+            };
+            let child = match open_at(dir, &name, libc::O_PATH) {
+                Ok(f) => f,
+                Err(_) => {
+                    self.errors += 1;
+                    continue;
+                }
+            };
+            let file = File::from(child);
+            let meta = match file.metadata() {
+                Ok(m) => m,
+                Err(_) => {
+                    self.errors += 1;
+                    continue;
+                }
+            };
+            if meta.dev() != device {
+                continue;
+            }
+            if meta.is_dir() {
+                if !self.seen.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
+                match open_at(dir, &name, libc::O_RDONLY | libc::O_DIRECTORY) {
+                    Ok(subdir) => {
+                        // Verify the directory still identifies the inspected inode.
+                        let submeta = File::from(subdir.try_clone()?).metadata()?;
+                        if submeta.dev() != meta.dev() || submeta.ino() != meta.ino() {
+                            self.errors += 1;
+                            continue;
+                        }
+                        match self.directory(&subdir, device, depth + 1, kind) {
+                            Ok(n) => bytes = bytes.saturating_add(n),
+                            Err(_) => self.errors += 1,
+                        }
+                    }
+                    Err(_) => self.errors += 1,
+                }
+            } else if meta.is_file()
+                && kind.accepts(&name)
+                && self.seen.insert((meta.dev(), meta.ino()))
+            {
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+fn review_roots(roots: Vec<(PathBuf, Kind, &'static str)>) -> CacheReport {
+    let mut report = CacheReport::default();
+    let mut walk = Walk::default();
+    for (path, kind, reason) in roots {
+        if walk.visited >= MAX_ENTRIES {
+            walk.limited = true;
+            break;
+        }
+        let dir = match open_dir(&path) {
+            Ok(dir) => dir,
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                report.warnings.push(format!(
+                    "Skipped inaccessible or linked cache: {}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let meta = match dir.try_clone().and_then(|fd| File::from(fd).metadata()) {
+            Ok(m) => m,
+            Err(_) => {
+                report
+                    .warnings
+                    .push(format!("Cannot inspect cache: {}", path.display()));
+                continue;
+            }
+        };
+        if !walk.seen.insert((meta.dev(), meta.ino())) {
+            continue;
+        }
+        match walk.directory(&dir, meta.dev(), 0, kind) {
+            Ok(bytes) if bytes > 0 => report.entries.push(CacheEntry {
+                path,
+                bytes,
+                reason: reason.into(),
+            }),
+            Ok(_) => (),
+            Err(_) => report
+                .warnings
+                .push(format!("Cannot read cache: {}", path.display())),
+        }
+    }
+    if walk.limited {
+        report
+            .warnings
+            .push("Cache review reached its entry or depth limit; totals may be incomplete".into());
+    }
+    if walk.errors > 0 {
+        report.warnings.push(format!(
+            "Skipped {} unreadable or changed cache entries",
+            walk.errors
+        ));
+    }
+    report
+}
+
+/// Review known caches and package archives without deleting or executing files.
+/// Package archives may be useful for offline reinstalls and rollbacks.
+pub fn review() -> Result<CacheReport> {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".cache"))
+        })
+        .context("No absolute XDG_CACHE_HOME or HOME is available")?;
+    let mut roots = vec![];
+    for (name, reason) in [
+        (
+            "thumbnails",
+            "Thumbnail cache, regenerated when images are viewed",
+        ),
+        (
+            "pip",
+            "Pip download and wheel cache, may require downloads to rebuild",
+        ),
+        ("uv", "uv package cache, may require downloads to rebuild"),
+        (
+            "npm/_cacache",
+            "npm content cache, may require downloads to rebuild",
+        ),
+        (
+            "yarn",
+            "Yarn package cache, may require downloads to rebuild",
+        ),
+        (
+            "mesa_shader_cache",
+            "Mesa shader cache, regenerated by graphics applications",
+        ),
+        ("fontconfig", "Font discovery cache, can be regenerated"),
+    ] {
+        roots.push((cache.join(name), Kind::Cache, reason));
+    }
+    roots.extend([
+        (
+            PathBuf::from("/var/cache/pacman/pkg"),
+            Kind::Pacman,
+            "Pacman package archives, useful for offline reinstalls and rollbacks",
+        ),
+        (
+            PathBuf::from("/var/cache/apt/archives"),
+            Kind::Deb,
+            "APT package archives, may be needed for offline reinstalls",
+        ),
+        (
+            PathBuf::from("/var/cache/dnf"),
+            Kind::Rpm,
+            "DNF RPM archives, may be needed for offline reinstalls",
+        ),
+        (
+            PathBuf::from("/var/cache/libdnf5"),
+            Kind::Rpm,
+            "DNF RPM archives, may be needed for offline reinstalls",
+        ),
+    ]);
+    Ok(review_roots(roots))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn counts_regular_files_once_and_never_follows_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("one"), b"12345").unwrap();
+        fs::hard_link(cache.join("one"), cache.join("two")).unwrap();
+        fs::write(tmp.path().join("outside"), b"outside data").unwrap();
+        symlink(tmp.path().join("outside"), cache.join("link")).unwrap();
+        symlink(tmp.path(), cache.join("loop")).unwrap();
+        let report = review_roots(vec![(cache, Kind::Cache, "test")]);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].bytes, 5);
+        assert!(tmp.path().join("outside").exists());
+    }
+
+    #[test]
+    fn archives_are_filtered_and_linked_roots_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archives = tmp.path().join("archives");
+        fs::create_dir(&archives).unwrap();
+        fs::write(archives.join("a.deb"), b"123").unwrap();
+        fs::write(archives.join("lock"), b"123456").unwrap();
+        symlink(&archives, tmp.path().join("alias")).unwrap();
+        let report = review_roots(vec![
+            (archives, Kind::Deb, "archives"),
+            (tmp.path().join("alias"), Kind::Deb, "alias"),
+        ]);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].bytes, 3);
+        assert_eq!(report.warnings.len(), 1);
+    }
+}
