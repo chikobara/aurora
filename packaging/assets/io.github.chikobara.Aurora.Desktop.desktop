@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Aurora
+Comment=Review installed applications and local storage
+Exec=aurora-gtk
+Icon=io.github.chikobara.Aurora.Desktop
+Terminal=false
+Categories=System;Utility;
+StartupNotify=true

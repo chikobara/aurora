@@ -1,0 +1,22 @@
+pkgbase=aurora-maintenance
+pkgname=(aurora-maintenance-core aurora-maintenance-gui)
+pkgver="${AURORA_VERSION:?}"
+pkgrel="${AURORA_REVISION:?}"
+arch=("${AURORA_ARCH:?}")
+license=('LicenseRef-Undeclared')
+depends=()
+options=('!strip' '!debug')
+source=()
+sha256sums=()
+
+package_aurora-maintenance-core() {
+    pkgdesc='Aurora command-line tools and user service'
+    depends=('glibc' 'gcc-libs' 'sqlite')
+    cp -a "${AURORA_STAGE:?}/core/." "${pkgdir}/"
+}
+
+package_aurora-maintenance-gui() {
+    pkgdesc='Aurora GTK desktop application'
+    depends=("aurora-maintenance-core=${pkgver}-${pkgrel}" 'gtk4')
+    cp -a "${AURORA_STAGE:?}/gui/." "${pkgdir}/"
+}

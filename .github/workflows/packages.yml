@@ -1,0 +1,162 @@
+name: Native packages
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: arch
+            image: archlinux:base-devel
+            format: arch
+          - distro: debian
+            image: debian:trixie
+            format: deb
+          - distro: ubuntu
+            image: ubuntu:24.04
+            format: deb
+          - distro: fedora
+            image: fedora:43
+            format: rpm
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build tools in the container
+        env:
+          DISTRO: ${{ matrix.distro }}
+        run: |
+          set -euo pipefail
+          case "$DISTRO" in
+            arch)
+              pacman -Syu --noconfirm
+              pacman -S --needed --noconfirm git curl ca-certificates pkgconf gtk4 sqlite fakeroot util-linux
+              useradd --create-home builder
+              ;;
+            debian|ubuntu)
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends build-essential pkg-config libgtk-4-dev libsqlite3-dev dpkg-dev git curl ca-certificates
+              ;;
+            fedora)
+              dnf install -y gcc gcc-c++ make pkgconf-pkg-config gtk4-devel sqlite-devel rpm-build git curl-minimal ca-certificates
+              ;;
+          esac
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.91.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build on the target distribution
+        run: cargo build --locked --bins --features gui
+      - name: Build both package revisions
+        env:
+          DISTRO: ${{ matrix.distro }}
+          FORMAT: ${{ matrix.format }}
+        run: |
+          set -euo pipefail
+          if [[ "$DISTRO" == arch ]]; then
+            install -d -o builder -g builder /tmp/aurora-pkgs/{1,2}
+            for revision in 1 2; do
+              runuser -u builder -- bash packaging/build.sh arch --debug --revision "$revision" --output "/tmp/aurora-pkgs/$revision"
+            done
+          else
+            for revision in 1 2; do
+              bash packaging/build.sh "$FORMAT" --debug --revision "$revision" --output "/tmp/aurora-pkgs/$revision"
+            done
+          fi
+      - name: Test headless core, GUI, upgrade and removal
+        env:
+          FORMAT: ${{ matrix.format }}
+        run: |
+          set -euo pipefail
+          case "$FORMAT" in
+            arch)
+              core1=(/tmp/aurora-pkgs/1/aurora-maintenance-core-*.pkg.tar.*)
+              gui1=(/tmp/aurora-pkgs/1/aurora-maintenance-gui-*.pkg.tar.*)
+              core2=(/tmp/aurora-pkgs/2/aurora-maintenance-core-*.pkg.tar.*)
+              gui2=(/tmp/aurora-pkgs/2/aurora-maintenance-gui-*.pkg.tar.*)
+              pacman -U --noconfirm "${core1[@]}"
+              ;;
+            deb)
+              core1=(/tmp/aurora-pkgs/1/aurora-maintenance-core_*.deb)
+              gui1=(/tmp/aurora-pkgs/1/aurora-maintenance-gui_*.deb)
+              core2=(/tmp/aurora-pkgs/2/aurora-maintenance-core_*.deb)
+              gui2=(/tmp/aurora-pkgs/2/aurora-maintenance-gui_*.deb)
+              apt-get install -y "${core1[@]}"
+              ;;
+            rpm)
+              core1=(/tmp/aurora-pkgs/1/aurora-maintenance-core-*.rpm)
+              gui1=(/tmp/aurora-pkgs/1/aurora-maintenance-gui-*.rpm)
+              core2=(/tmp/aurora-pkgs/2/aurora-maintenance-core-*.rpm)
+              gui2=(/tmp/aurora-pkgs/2/aurora-maintenance-gui-*.rpm)
+              dnf install -y "${core1[@]}"
+              ;;
+          esac
+          test -x /usr/bin/aurora
+          test -x /usr/bin/aurorad
+          test -f /usr/lib/systemd/user/aurorad.service
+          test ! -e /usr/bin/aurora-gtk
+          export XDG_CONFIG_HOME="$(mktemp -d)"
+          mkdir -p "$XDG_CONFIG_HOME/aurora"
+          echo 'protect = ["example"]' > "$XDG_CONFIG_HOME/aurora/rules.toml"
+          aurora --version
+          aurora scan --demo >/dev/null
+          case "$FORMAT" in
+            arch) pacman -U --noconfirm "${gui1[@]}"; pacman -U --noconfirm "${core2[@]}" "${gui2[@]}" ;;
+            deb) apt-get install -y "${gui1[@]}"; apt-get install -y "${core2[@]}" "${gui2[@]}" ;;
+            rpm) dnf install -y "${gui1[@]}"; dnf upgrade -y "${core2[@]}" "${gui2[@]}" ;;
+          esac
+          case "$FORMAT" in
+            arch)
+              test -x /usr/lib/aurora/aurora-pacman-helper
+              [[ $(stat -c '%a' /usr/lib/aurora/aurora-pacman-helper) == 755 ]]
+              # Disposable Arch container only. Use an otherwise unused leaf tool.
+              pacman -S --noconfirm tree
+              helper=/usr/lib/aurora/aurora-pacman-helper
+              version=$(pacman -Q tree | cut -d' ' -f2)
+              if "$helper" tree "0.invalid"; then exit 1; fi
+              pacman -Q tree
+              if "$helper" pacman "$(pacman -Q pacman | cut -d' ' -f2)"; then exit 1; fi
+              "$helper" tree "$version" 2>&1 | tee /tmp/aurora-txn.log
+              grep -F 'Checking Aurora selection' /tmp/aurora-txn.log
+              if pacman -Q tree; then exit 1; fi
+              [[ $(pacman -Q aurora-maintenance-core) == *-2 ]]
+              [[ $(pacman -Q aurora-maintenance-gui) == *-2 ]]
+              ;;
+            deb)
+              [[ $(dpkg-query -W -f='${Version}' aurora-maintenance-core) == *-2 ]]
+              [[ $(dpkg-query -W -f='${Version}' aurora-maintenance-gui) == *-2 ]]
+              ;;
+            rpm)
+              [[ $(rpm -q --qf '%{RELEASE}' aurora-maintenance-core) == 2* ]]
+              [[ $(rpm -q --qf '%{RELEASE}' aurora-maintenance-gui) == 2* ]]
+              rpm -q --requires aurora-maintenance-gui | grep -q '^aurora-maintenance-core'
+              ;;
+          esac
+          grep -Fx 'protect = ["example"]' "$XDG_CONFIG_HOME/aurora/rules.toml"
+          test -x /usr/bin/aurora-gtk
+          test -f /usr/share/applications/io.github.chikobara.Aurora.Desktop.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/io.github.chikobara.Aurora.Desktop.svg
+          if ldd /usr/bin/aurora-gtk | grep -q 'not found'; then
+            echo 'Missing GUI library' >&2
+            exit 1
+          fi
+          case "$FORMAT" in
+            arch) pacman -R --noconfirm aurora-maintenance-gui aurora-maintenance-core ;;
+            deb) apt-get remove -y aurora-maintenance-gui aurora-maintenance-core ;;
+            rpm) dnf remove -y aurora-maintenance-gui aurora-maintenance-core ;;
+          esac
+          grep -Fx 'protect = ["example"]' "$XDG_CONFIG_HOME/aurora/rules.toml"
+          test ! -e /usr/bin/aurora
+          test ! -e /usr/bin/aurora-gtk

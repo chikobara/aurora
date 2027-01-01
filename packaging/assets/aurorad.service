@@ -1,0 +1,10 @@
+[Unit]
+Description=Aurora user maintenance service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/aurorad --if-enabled
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
