@@ -15,6 +15,10 @@ finish() {
 trap finish EXIT
 win=$(timeout 20s xdotool search --sync --onlyvisible --name '^Aurora' | head -1)
 xdotool windowfocus "$win"
+# Exercise the read-only combined checkup and wait for the demo reveal.
+xdotool key --clearmodifiers ctrl+Return
+sleep 3
+kill -0 "$app"
 for size in '1070 780' '850 620'; do
     read -r width height <<< "$size"
     xdotool windowsize "$win" "$width" "$height"

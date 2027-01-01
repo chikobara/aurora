@@ -1,9 +1,16 @@
-use gtk::cairo::{Context, LinearGradient, RadialGradient};
+use gtk::cairo::{LinearGradient, RadialGradient};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::f64::consts::PI;
+#[path = "desktop/checkup.rs"]
+mod checkup;
+#[path = "desktop/icons.rs"]
+mod icons;
+#[path = "desktop/scanner.rs"]
+mod scanner;
+use checkup::overview;
+use icons::icon;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -81,6 +88,8 @@ struct State {
     performance_error: Option<String>,
     performance_busy: bool,
     show_startup: bool,
+    checking: bool,
+    has_checkup: bool,
     reduced_motion: bool,
     busy: bool,
     error: Option<String>,
@@ -89,6 +98,8 @@ struct State {
 struct Ui {
     root: gtk::Box,
     stage: gtk::Box,
+    scroll: gtk::ScrolledWindow,
+    rendered: Cell<Option<Page>>,
     title: gtk::Label,
     nav: Vec<(Page, gtk::Button)>,
     glass: gtk::Button,
@@ -123,153 +134,6 @@ fn button(text: &str, class: &str) -> gtk::Button {
     b.add_css_class(class);
     b
 }
-fn rounded(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    cr.new_sub_path();
-    cr.arc(x + w - r, y + r, r, -PI / 2.0, 0.0);
-    cr.arc(x + w - r, y + h - r, r, 0.0, PI / 2.0);
-    cr.arc(x + r, y + h - r, r, PI / 2.0, PI);
-    cr.arc(x + r, y + r, r, PI, 3.0 * PI / 2.0);
-    cr.close_path();
-}
-fn star(cr: &Context, x: f64, y: f64, r: f64) {
-    cr.move_to(x, y - r);
-    cr.curve_to(
-        x + r * 0.10,
-        y - r * 0.25,
-        x + r * 0.25,
-        y - r * 0.10,
-        x + r,
-        y,
-    );
-    cr.curve_to(
-        x + r * 0.25,
-        y + r * 0.10,
-        x + r * 0.10,
-        y + r * 0.25,
-        x,
-        y + r,
-    );
-    cr.curve_to(
-        x - r * 0.10,
-        y + r * 0.25,
-        x - r * 0.25,
-        y + r * 0.10,
-        x - r,
-        y,
-    );
-    cr.curve_to(
-        x - r * 0.25,
-        y - r * 0.10,
-        x - r * 0.10,
-        y - r * 0.25,
-        x,
-        y - r,
-    );
-    cr.close_path();
-    let _ = cr.fill();
-}
-fn icon(kind: &str, size: i32) -> gtk::DrawingArea {
-    let a = gtk::DrawingArea::new();
-    a.set_content_width(size);
-    a.set_content_height(size);
-    let kind = kind.to_owned();
-    a.set_draw_func(move |_, cr, w, h| {
-        let s = f64::from(w.min(h)) / 24.0;
-        cr.scale(s, s);
-        if kind == "brand" {
-            let g = LinearGradient::new(2.0, 2.0, 23.0, 23.0);
-            g.add_color_stop_rgb(0.0, 0.30, 0.91, 0.94);
-            g.add_color_stop_rgb(0.52, 0.59, 0.48, 1.0);
-            g.add_color_stop_rgb(1.0, 0.94, 0.43, 0.71);
-            let _ = cr.set_source(&g);
-            cr.move_to(1.0, 20.0);
-            cr.line_to(9.0, 3.0);
-            cr.curve_to(10.5, 0.0, 13.5, 0.0, 15.0, 3.0);
-            cr.line_to(23.0, 20.0);
-            cr.curve_to(19.0, 24.0, 15.0, 17.0, 12.0, 11.0);
-            cr.line_to(8.0, 20.0);
-            cr.curve_to(5.0, 24.0, 3.0, 23.0, 1.0, 20.0);
-            let _ = cr.fill();
-            cr.arc(12.0, 20.0, 2.1, 0.0, 2.0 * PI);
-            let _ = cr.fill();
-            return;
-        }
-        let (r, g, b) = match kind.as_str() {
-            "overview" => (0.50, 0.32, 0.94),
-            "apps" => (0.91, 0.46, 0.14),
-            "storage" => (0.40, 0.32, 0.89),
-            "photos" => (0.76, 0.27, 0.58),
-            _ => (0.04, 0.63, 0.61),
-        };
-        let grad = LinearGradient::new(1.0, 0.0, 18.0, 24.0);
-        grad.add_color_stop_rgb(
-            0.0,
-            (r + 0.32_f64).min(1.0),
-            (g + 0.32_f64).min(1.0),
-            (b + 0.32_f64).min(1.0),
-        );
-        grad.add_color_stop_rgb(0.48, r, g, b);
-        grad.add_color_stop_rgb(1.0, r * 0.65, g * 0.65, b * 0.76);
-        rounded(cr, 0.5, 0.5, 23.0, 23.0, 6.5);
-        let _ = cr.set_source(&grad);
-        let _ = cr.fill_preserve();
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.32);
-        cr.set_line_width(0.8);
-        let _ = cr.stroke();
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        cr.set_line_width(1.7);
-        cr.set_line_cap(gtk::cairo::LineCap::Round);
-        cr.set_line_join(gtk::cairo::LineJoin::Round);
-        match kind.as_str() {
-            "overview" => {
-                star(cr, 10.5, 13.0, 6.2);
-                star(cr, 17.8, 6.8, 3.1);
-            }
-            "apps" => {
-                for (x, y) in [(5.0, 5.0), (13.5, 5.0), (5.0, 13.5), (13.5, 13.5)] {
-                    rounded(cr, x, y, 5.5, 5.5, 1.3);
-                    let _ = cr.stroke();
-                }
-            }
-            "photos" => {
-                rounded(cr, 4.0, 5.0, 16.0, 14.0, 2.0);
-                let _ = cr.stroke();
-                cr.arc(15.5, 9.0, 1.5, 0.0, 2.0 * PI);
-                let _ = cr.fill();
-                cr.move_to(5.5, 17.0);
-                cr.line_to(10.0, 11.5);
-                cr.line_to(15.0, 17.0);
-                let _ = cr.stroke();
-            }
-            "storage" => {
-                cr.arc(11.0, 13.0, 7.0, 0.0, 2.0 * PI);
-                let _ = cr.stroke();
-                cr.move_to(11.0, 6.0);
-                cr.line_to(11.0, 13.0);
-                cr.line_to(18.0, 13.0);
-                let _ = cr.stroke();
-                cr.move_to(15.0, 4.0);
-                cr.line_to(15.0, 9.0);
-                cr.line_to(20.0, 9.0);
-                let _ = cr.stroke();
-            }
-            _ => {
-                cr.move_to(3.0, 12.0);
-                for (x, y) in [
-                    (8.0, 12.0),
-                    (10.0, 6.0),
-                    (13.0, 18.0),
-                    (16.0, 10.0),
-                    (21.0, 10.0),
-                ] {
-                    cr.line_to(x, y);
-                }
-                let _ = cr.stroke();
-            }
-        }
-    });
-    a
-}
 fn backdrop(glass: Rc<Cell<bool>>) -> gtk::DrawingArea {
     let a = gtk::DrawingArea::new();
     a.set_hexpand(true);
@@ -282,15 +146,15 @@ fn backdrop(glass: Rc<Cell<bool>>) -> gtk::DrawingArea {
         }
         let (w, h) = (f64::from(w), f64::from(h));
         let base = LinearGradient::new(0.0, 0.0, w * 0.75, h);
-        base.add_color_stop_rgb(0.0, 0.29, 0.20, 0.64);
-        base.add_color_stop_rgb(0.49, 0.16, 0.14, 0.37);
-        base.add_color_stop_rgb(1.0, 0.12, 0.33, 0.52);
+        base.add_color_stop_rgb(0.0, 0.30, 0.06, 0.48);
+        base.add_color_stop_rgb(0.49, 0.19, 0.055, 0.39);
+        base.add_color_stop_rgb(1.0, 0.075, 0.026, 0.20);
         let _ = cr.set_source(&base);
         let _ = cr.paint();
         for (x, y, r, red, green, blue, alpha) in [
-            (0.94, 0.54, 0.55, 0.68, 0.16, 0.58, 0.8),
-            (0.13, 0.93, 0.50, 0.13, 0.53, 0.66, 0.65),
-            (0.25, 0.05, 0.53, 0.39, 0.29, 0.81, 0.6),
+            (0.98, 0.03, 0.65, 0.12, 0.03, 0.43, 0.7),
+            (0.06, 0.85, 0.71, 0.48, 0.10, 0.82, 0.62),
+            (0.39, 0.04, 0.59, 0.76, 0.09, 0.78, 0.62),
         ] {
             let grad = RadialGradient::new(w * x, h * y, 0.0, w * x, h * y, w.max(h) * r);
             grad.add_color_stop_rgba(0.0, red, green, blue, alpha);
@@ -322,97 +186,6 @@ fn backdrop(glass: Rc<Cell<bool>>) -> gtk::DrawingArea {
     });
     a
 }
-fn hero_art(glass: Rc<Cell<bool>>) -> gtk::DrawingArea {
-    let a = gtk::DrawingArea::new();
-    a.set_content_height(330);
-    a.set_hexpand(true);
-    a.set_draw_func(move |_, cr, w, h| {
-        let w = f64::from(w);
-        rounded(cr, 0.0, 0.0, w, f64::from(h), 16.0);
-        cr.clip();
-        let bg = LinearGradient::new(0.0, 0.0, w, 320.0);
-        bg.add_color_stop_rgb(0.0, 0.08, 0.24, 0.40);
-        bg.add_color_stop_rgb(0.46, 0.19, 0.13, 0.45);
-        bg.add_color_stop_rgb(1.0, 0.37, 0.11, 0.38);
-        let _ = cr.set_source(&bg);
-        let _ = cr.paint();
-        if glass.get() {
-            let glow = RadialGradient::new(w * 0.47, 66.0, 0.0, w * 0.47, 66.0, w * 0.58);
-            glow.add_color_stop_rgba(0.0, 0.49, 0.36, 0.93, 0.82);
-            glow.add_color_stop_rgba(1.0, 0.35, 0.22, 0.72, 0.0);
-            let _ = cr.set_source(&glow);
-            let _ = cr.paint();
-            let wave = LinearGradient::new(0.0, 0.0, w, 0.0);
-            wave.add_color_stop_rgba(0.0, 0.12, 0.95, 1.0, 0.38);
-            wave.add_color_stop_rgba(0.38, 0.36, 0.64, 1.0, 0.12);
-            wave.add_color_stop_rgba(0.70, 0.84, 0.52, 1.0, 0.21);
-            wave.add_color_stop_rgba(1.0, 1.0, 0.53, 0.84, 0.37);
-            let _ = cr.set_source(&wave);
-            cr.set_line_width(1.15);
-            for i in 0..42 {
-                let t = f64::from(i);
-                cr.move_to(0.0, 95.0 + t * 2.7);
-                cr.curve_to(
-                    w * 0.24,
-                    245.0 - t * 1.1,
-                    w * 0.40,
-                    142.0 + t * 1.8,
-                    w * 0.57,
-                    157.0 + t * 0.9,
-                );
-                cr.curve_to(
-                    w * 0.73,
-                    176.0 + t * 0.5,
-                    w * 0.85,
-                    72.0 + t * 2.4,
-                    w,
-                    120.0 + t * 2.9,
-                );
-                let _ = cr.stroke();
-            }
-            for i in 0..44 {
-                let x = f64::from((i * 179 + 5) % 700) / 700.0 * w;
-                let y = f64::from(9 + (i * 53) % 213);
-                cr.set_source_rgba(0.9, 0.94, 1.0, 0.24 + f64::from(i % 5) * 0.08);
-                cr.arc(x, y, if i % 7 == 0 { 1.5 } else { 0.7 }, 0.0, 2.0 * PI);
-                let _ = cr.fill();
-            }
-        }
-        let cx = w / 2.0;
-        let cy = 96.0;
-        let halo = RadialGradient::new(cx, cy, 57.0, cx, cy, 90.0);
-        halo.add_color_stop_rgba(0.0, 0.61, 0.59, 1.0, 0.35);
-        halo.add_color_stop_rgba(1.0, 0.61, 0.59, 1.0, 0.0);
-        cr.arc(cx, cy, 90.0, 0.0, 2.0 * PI);
-        let _ = cr.set_source(&halo);
-        let _ = cr.fill();
-        let rim = LinearGradient::new(cx - 60.0, cy - 65.0, cx + 50.0, cy + 70.0);
-        rim.add_color_stop_rgb(0.0, 0.74, 0.86, 1.0);
-        rim.add_color_stop_rgb(0.30, 0.65, 0.52, 1.0);
-        rim.add_color_stop_rgb(0.68, 0.49, 0.33, 0.91);
-        rim.add_color_stop_rgb(1.0, 0.28, 0.86, 1.0);
-        cr.arc(cx, cy, 74.0, 0.0, 2.0 * PI);
-        let _ = cr.set_source(&rim);
-        let _ = cr.fill();
-        cr.arc(cx, cy, 68.0, 0.0, 2.0 * PI);
-        let sphere = RadialGradient::new(cx - 26.0, cy - 38.0, 1.0, cx + 12.0, cy + 18.0, 94.0);
-        sphere.add_color_stop_rgb(0.0, 0.91, 0.96, 1.0);
-        sphere.add_color_stop_rgb(0.13, 0.69, 0.73, 1.0);
-        sphere.add_color_stop_rgb(0.40, 0.49, 0.39, 0.95);
-        sphere.add_color_stop_rgb(0.73, 0.27, 0.13, 0.69);
-        sphere.add_color_stop_rgb(1.0, 0.82, 0.42, 0.95);
-        let _ = cr.set_source(&sphere);
-        let _ = cr.fill_preserve();
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.28);
-        cr.set_line_width(1.2);
-        let _ = cr.stroke();
-        cr.set_source_rgb(0.97, 0.97, 1.0);
-        star(cr, cx - 5.0, cy + 3.0, 31.0);
-        star(cr, cx + 23.0, cy - 21.0, 13.0);
-    });
-    a
-}
-
 fn clear_box(b: &gtk::Box) {
     while let Some(child) = b.first_child() {
         b.remove(&child);
@@ -513,73 +286,6 @@ fn activity_cards(demo: bool) -> gtk::Box {
     ));
     cards
 }
-fn overview(ui: &AppUi) {
-    let hero = gtk::Overlay::new();
-    hero.add_css_class("hero");
-    hero.set_overflow(gtk::Overflow::Hidden);
-    hero.set_child(Some(&hero_art(ui.glass_on.clone())));
-    let copy = box_v(8);
-    copy.set_halign(gtk::Align::Center);
-    copy.set_valign(gtk::Align::End);
-    copy.set_margin_bottom(22);
-    copy.set_margin_start(10);
-    copy.set_margin_end(10);
-    copy.append(&centered("Ready for a checkup?", "hero-title"));
-    copy.append(&centered(
-        "Review package dependencies and local storage.",
-        "hero-sub",
-    ));
-    let scan = button(
-        if ui.state.borrow().busy {
-            "Scanning…"
-        } else if ui.state.borrow().demo {
-            "Run demo scan"
-        } else {
-            "Run package scan"
-        },
-        "hero-action",
-    );
-    scan.set_halign(gtk::Align::Center);
-    scan.set_margin_top(5);
-    scan.set_sensitive(!ui.state.borrow().busy);
-    let u = ui.clone();
-    scan.connect_clicked(move |_| start_packages(&u));
-    copy.append(&scan);
-    hero.add_overlay(&copy);
-    ui.stage.append(&hero);
-    ui.stage.append(&section(
-        "System activity",
-        if ui.state.borrow().demo {
-            "Sample readings"
-        } else {
-            "Local readings"
-        },
-    ));
-    let meters = box_v(0);
-    meters.append(&activity_cards(ui.state.borrow().demo));
-    ui.meters.replace(Some(meters.clone()));
-    ui.stage.append(&meters);
-    ui.stage.append(&section("Quick tools", ""));
-    let shortcuts = box_h(10);
-    for (name, kind, page) in [
-        ("Review packages", "apps", Page::Applications),
-        ("Explore storage", "storage", Page::Storage),
-        ("System activity", "activity", Page::Activity),
-    ] {
-        let b = gtk::Button::new();
-        b.add_css_class("panel");
-        b.add_css_class("shortcut");
-        b.set_hexpand(true);
-        let row = box_h(9);
-        row.append(&icon(kind, 25));
-        row.append(&label(name, "shortcut-text"));
-        b.set_child(Some(&row));
-        let u = ui.clone();
-        b.connect_clicked(move |_| go(&u, page));
-        shortcuts.append(&b);
-    }
-    ui.stage.append(&shortcuts);
-}
 fn go(ui: &AppUi, page: Page) {
     ui.state.borrow_mut().page = page;
     if page == Page::Activity
@@ -614,7 +320,9 @@ fn render(ui: &AppUi) {
             b.remove_css_class("active");
         }
     }
-    if ui.state.borrow().busy || ui.state.borrow().action_busy {
+    if (ui.state.borrow().busy || ui.state.borrow().action_busy)
+        && !(page == Page::Overview && ui.state.borrow().checking)
+    {
         let progress = box_h(10);
         progress.add_css_class("panel");
         progress.add_css_class("scan-progress");
@@ -666,6 +374,18 @@ fn render(ui: &AppUi) {
         Page::Review => review(ui),
         Page::TransactionConfirm => transaction_confirm_page(ui),
         Page::Photos => photos_page(ui),
+    }
+    if ui.rendered.replace(Some(page)) != Some(page) {
+        ui.scroll.vadjustment().set_value(0.);
+        if page != Page::Overview {
+            let mut next = ui.stage.first_child();
+            let mut delay = 0;
+            while let Some(child) = next {
+                checkup::reveal(&child, delay, ui.state.borrow().reduced_motion);
+                delay = (delay + 35).min(105);
+                next = child.next_sibling();
+            }
+        }
     }
 }
 fn run_action<T, F, C>(ui: &AppUi, work: F, done: C)
@@ -783,7 +503,7 @@ fn commit_trash(ui: &AppUi) {
     );
 }
 enum ScanData {
-    Packages(aurora::Report),
+    Packages(aurora::Report, Option<Box<MaintenanceView>>),
     Storage(Box<aurora::storage::StorageReport>),
 }
 fn receive_scan(ui: &AppUi, rx: mpsc::Receiver<Result<ScanData, String>>) {
@@ -793,8 +513,13 @@ fn receive_scan(ui: &AppUi, rx: mpsc::Receiver<Result<ScanData, String>>) {
             Ok(result) => {
                 let mut s = u.state.borrow_mut();
                 s.busy = false;
+                s.checking = false;
                 match result {
-                    Ok(ScanData::Packages(report)) => {
+                    Ok(ScanData::Packages(report, maintenance)) => {
+                        s.has_checkup = maintenance.is_some();
+                        if let Some(view) = maintenance {
+                            s.maintenance = Some(*view);
+                        }
                         s.report = Some(report);
                         s.selected.clear();
                         s.transaction_plan = None;
@@ -807,7 +532,7 @@ fn receive_scan(ui: &AppUi, rx: mpsc::Receiver<Result<ScanData, String>>) {
                         s.orphans = false;
                         s.hide_protected = false;
                         s.limit = 75;
-                        if s.page == Page::Overview || s.page == Page::Applications {
+                        if s.page == Page::Overview && !s.has_checkup {
                             s.page = Page::Applications;
                         }
                     }
@@ -833,6 +558,7 @@ fn receive_scan(ui: &AppUi, rx: mpsc::Receiver<Result<ScanData, String>>) {
             Err(mpsc::TryRecvError::Disconnected) => {
                 let mut s = u.state.borrow_mut();
                 s.busy = false;
+                s.checking = false;
                 s.error = Some("The scan worker stopped unexpectedly.".into());
                 drop(s);
                 render(&u);
@@ -858,7 +584,11 @@ fn start_packages(ui: &AppUi) {
         } else {
             aurora::client::scan()
         };
-        let _ = tx.send(result.map(ScanData::Packages).map_err(|e| format!("{e:#}")));
+        let _ = tx.send(
+            result
+                .map(|r| ScanData::Packages(r, None))
+                .map_err(|e| format!("{e:#}")),
+        );
     });
     render(ui);
     receive_scan(ui, rx);
@@ -884,6 +614,7 @@ fn start_storage(ui: &AppUi, path: PathBuf) {
         s.storage = Some(report);
         s.storage_view = StorageView::Overview;
         s.busy = false;
+        s.checking = false;
         drop(s);
         render(ui);
         return;
@@ -1825,12 +1556,8 @@ fn trash_review_page(ui: &AppUi) {
     actions.append(&confirm);
     ui.stage.append(&actions);
 }
-fn start_maintenance(ui: &AppUi) {
-    if ui.state.borrow().busy || ui.state.borrow().action_busy {
-        return;
-    }
-    if ui.state.borrow().demo {
-        let view = MaintenanceView {
+fn sample_maintenance() -> MaintenanceView {
+    MaintenanceView {
             cache: Ok(aurora::cache::CacheReport {
                 entries: vec![
                     aurora::cache::CacheEntry {
@@ -1849,7 +1576,14 @@ fn start_maintenance(ui: &AppUi) {
                 reason: "VLC data location; no matching package or Flatpak ID in the sample inventory. It may contain personal data.".into(),
             }]),
             inventory_notes: vec![],
-        };
+        }
+}
+fn start_maintenance(ui: &AppUi) {
+    if ui.state.borrow().busy || ui.state.borrow().action_busy {
+        return;
+    }
+    if ui.state.borrow().demo {
+        let view = sample_maintenance();
         ui.state.borrow_mut().maintenance = Some(view);
         render(ui);
         return;
@@ -2836,7 +2570,7 @@ fn build(app: &gtk::Application, demo: bool) {
     overlay.add_overlay(&root);
     let rail = box_v(4);
     rail.add_css_class("rail");
-    rail.set_size_request(164, -1);
+    rail.set_size_request(182, -1);
     let brand = box_h(8);
     brand.add_css_class("brand");
     brand.append(&icon("brand", 32));
@@ -2866,7 +2600,7 @@ fn build(app: &gtk::Application, demo: bool) {
             Page::Photos => "Photo review · Ctrl+5",
         }));
         let row = box_h(10);
-        row.append(&icon(kind, 25));
+        row.append(&icon(kind, 30));
         row.append(&label(name, "nav-text"));
         b.set_child(Some(&row));
         rail.append(&b);
@@ -2901,7 +2635,19 @@ fn build(app: &gtk::Application, demo: bool) {
     glass.set_valign(gtk::Align::Center);
     glass.set_tooltip_text(Some("Toggle glass effects"));
     header.append(&glass);
-    let motion = button("Motion on", "glass-toggle");
+    let initial_reduced =
+        gtk::Settings::default().is_some_and(|settings| !settings.is_gtk_enable_animations());
+    if initial_reduced {
+        root.add_css_class("reduced-motion");
+    }
+    let motion = button(
+        if initial_reduced {
+            "Motion off"
+        } else {
+            "Motion on"
+        },
+        "glass-toggle",
+    );
     motion.set_valign(gtk::Align::Center);
     motion.set_tooltip_text(Some("Toggle reduced motion"));
     header.append(&motion);
@@ -2919,6 +2665,8 @@ fn build(app: &gtk::Application, demo: bool) {
     let ui = Rc::new(Ui {
         root: root.clone(),
         stage,
+        scroll,
+        rendered: Cell::new(None),
         title,
         nav,
         glass: glass.clone(),
@@ -2958,7 +2706,9 @@ fn build(app: &gtk::Application, demo: bool) {
             performance_error: None,
             performance_busy: false,
             show_startup: false,
-            reduced_motion: false,
+            checking: false,
+            has_checkup: false,
+            reduced_motion: initial_reduced,
             busy: false,
             error: None,
             demo,
@@ -3004,6 +2754,10 @@ fn build(app: &gtk::Application, demo: bool) {
         let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
         let alt = mods.contains(gdk::ModifierType::ALT_MASK);
         if ctrl {
+            if key == gdk::Key::Return && u.state.borrow().page == Page::Overview {
+                checkup::start(&u);
+                return glib::Propagation::Stop;
+            }
             let page = match key.to_unicode() {
                 Some('1') => Some(Page::Overview),
                 Some('2') => Some(Page::Applications),

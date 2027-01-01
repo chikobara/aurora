@@ -6,6 +6,12 @@ A local Linux maintenance app built with Rust and GTK4. Review packages, executa
 
 ![Aurora’s native GTK4 dashboard with simulated data](docs/overview.png)
 
+[Watch the eight-second checkup demo](docs/checkup.mp4)
+
+Choose **Scan** or press **Ctrl+Enter** on Overview to check packages, dependencies, known caches and possible app leftovers. Open a card to review the evidence. A scan never removes anything. The cache card shows the size observed at scan time. Some of those files may still be in use.
+
+![Aurora’s review cards showing sample results](docs/findings.png)
+
 ## Build and run
 
 Use Rust 1.91 or later, Cargo, a C toolchain, pkg-config and SQLite development files. The desktop app needs GTK 4.8 or later and a graphical session. Shared scans use the user session bus.
@@ -19,7 +25,7 @@ For a simulated inventory and dashboard, run `./target/debug/aurora-gtk --demo`.
 
 ## Desktop navigation
 
-Press Ctrl+1 through Ctrl+5 for Overview, Applications, Storage map, Activity and Photo review. Ctrl+F focuses package search. Ctrl+R refreshes applications or activity. Escape returns from a review. Use the top bar to switch to solid surfaces or reduce motion.
+Press Ctrl+1 through Ctrl+5 for Overview, Applications, Storage map, Activity and Photo review. Ctrl+F focuses package search. Ctrl+R refreshes applications or activity. Escape returns from a review. Use the top bar to switch to solid surfaces or reduce motion. On startup Aurora respects the GTK animation preference. Motion off stops the floating layers, scan sweep, pulse and card transitions.
 
 ![Storage map with simulated folders and a duplicate group](docs/storage.png)
 
