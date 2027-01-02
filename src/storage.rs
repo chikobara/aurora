@@ -6,7 +6,8 @@ use std::io::{BufReader, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const MAX_ENTRIES: usize = 200_000;
+// Duplicate candidates are bounded independently of the read-only totals.
+const MAX_DUPLICATE_CANDIDATES: usize = 300_000;
 const MAX_DEPTH: usize = 64;
 const MAX_HASH_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_VERIFY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -178,6 +179,10 @@ fn equal_files(a: &Candidate, b: &Candidate) -> Result<bool> {
 /// Inspect a directory without modifying it. Sizes are logical, deduplicated
 /// by device and inode. Hard links are attributed to the first path visited.
 pub fn scan(root: &Path) -> Result<StorageReport> {
+    scan_with_candidate_limit(root, MAX_DUPLICATE_CANDIDATES)
+}
+
+fn scan_with_candidate_limit(root: &Path, candidate_limit: usize) -> Result<StorageReport> {
     let initial =
         fs::symlink_metadata(root).with_context(|| format!("inspect {}", root.display()))?;
     if !initial.is_dir() || initial.file_type().is_symlink() {
@@ -214,16 +219,18 @@ pub fn scan(root: &Path) -> Result<StorageReport> {
     let mut seen = HashSet::new();
     let mut folders: BTreeMap<PathBuf, u64> = BTreeMap::new();
     let mut sizes: HashMap<u64, Vec<Candidate>> = HashMap::new();
+    let mut candidate_count = 0usize;
     let mut large = Vec::new();
     let cutoff = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()
         .saturating_sub(365 * 86400) as i64;
-    'walk: while let Some((dir, depth)) = stack.pop() {
+    while let Some((dir, depth)) = stack.pop() {
         // Check for directory replacement before opening it.
         match (fs::symlink_metadata(&dir), dir.canonicalize()) {
             (Ok(m), Ok(p)) if m.is_dir() && m.dev() == initial.dev() && p == dir => (),
             _ => {
+                r.limit("Storage totals may be partial because directories changed or were inaccessible.");
                 r.issue(format!(
                     "Directory changed or inaccessible: {}",
                     dir.display()
@@ -234,19 +241,17 @@ pub fn scan(root: &Path) -> Result<StorageReport> {
         let entries = match fs::read_dir(&dir) {
             Ok(it) => it,
             Err(e) => {
+                r.limit("Storage totals may be partial because entries were inaccessible.");
                 r.issue(format!("{}: {e}", dir.display()));
                 continue;
             }
         };
         for entry in entries {
-            if r.entries_examined >= MAX_ENTRIES {
-                r.limit("Entry limit reached; remaining directories were not scanned.");
-                break 'walk;
-            }
             r.entries_examined += 1;
             let path = match entry {
                 Ok(e) => e.path(),
                 Err(e) => {
+                    r.limit("Storage totals may be partial because entries were inaccessible.");
                     r.issue(format!("{}: {e}", dir.display()));
                     continue;
                 }
@@ -254,6 +259,7 @@ pub fn scan(root: &Path) -> Result<StorageReport> {
             let m = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(e) => {
+                    r.limit("Storage totals may be partial because entries were inaccessible.");
                     r.issue(format!("{}: {e}", path.display()));
                     continue;
                 }
@@ -275,7 +281,8 @@ pub fn scan(root: &Path) -> Result<StorageReport> {
                     stack.push((path, depth + 1));
                 }
             } else if m.is_file() {
-                if !seen.insert((m.dev(), m.ino())) {
+                // Single-link files cannot have another hard-link name.
+                if m.nlink() > 1 && !seen.insert((m.dev(), m.ino())) {
                     r.hard_links_skipped += 1;
                     continue;
                 }
@@ -315,7 +322,10 @@ pub fn scan(root: &Path) -> Result<StorageReport> {
                     large.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then(a.path.cmp(&b.path)));
                     large.truncate(TOP_FILES);
                 }
-                if bytes > 0 {
+                if bytes > 0 && candidate_count >= candidate_limit {
+                    r.limit("Duplicate candidate limit reached; duplicate analysis is partial. Storage totals are unaffected.");
+                } else if bytes > 0 {
+                    candidate_count += 1;
                     sizes.entry(bytes).or_default().push(Candidate {
                         path,
                         bytes,
@@ -354,7 +364,7 @@ pub fn scan(root: &Path) -> Result<StorageReport> {
         let mut hashes: HashMap<blake3::Hash, Vec<Candidate>> = HashMap::new();
         for c in candidates {
             if bytes > MAX_HASH_BYTES.saturating_sub(r.hash_bytes) {
-                r.limit("Hash byte budget reached; some candidates were not hashed.");
+                r.limit("Duplicate hash byte budget reached; some candidates were not hashed. Storage totals are unaffected.");
                 continue;
             }
             r.hash_bytes += bytes;
@@ -371,7 +381,7 @@ pub fn scan(root: &Path) -> Result<StorageReport> {
                     let cost = bytes.saturating_mul(2);
                     if cost > MAX_VERIFY_BYTES.saturating_sub(r.verify_bytes) {
                         r.limit(
-                            "Verification byte budget reached; some matches were not verified.",
+                            "Duplicate verification byte budget reached; some matches were not verified. Storage totals are unaffected.",
                         );
                         continue 'candidate;
                     }
@@ -529,6 +539,48 @@ mod tests {
         assert!(summary(&report).contains("Immediate space freed: 0 bytes"));
         assert!(root.join("folder/copy").exists());
         assert!(serde_json::to_string(&report).is_ok());
+    }
+
+    #[test]
+    fn duplicate_budget_does_not_limit_totals() {
+        let temp = tempfile::tempdir().unwrap();
+        for index in 0..8 {
+            fs::write(temp.path().join(format!("file-{index}")), b"same").unwrap();
+        }
+        let report = scan_with_candidate_limit(temp.path(), 2).unwrap();
+        assert_eq!(report.files, 8);
+        assert_eq!(report.total_bytes, 32);
+        assert_eq!(report.entries_examined, 8);
+        assert_eq!(report.duplicates.len(), 1);
+        assert_eq!(report.duplicates[0].paths.len(), 2);
+        assert!(
+            report
+                .limits
+                .iter()
+                .any(|s| s.contains("Duplicate candidate"))
+        );
+        assert!(
+            !report
+                .limits
+                .iter()
+                .any(|s| s.contains("Storage totals may be partial"))
+        );
+    }
+
+    // Exercise the former traversal cutoff on demand without slowing the normal suite.
+    #[test]
+    #[ignore = "creates 200,001 directory entries"]
+    fn traverses_past_former_entry_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("original"), b"x").unwrap();
+        for index in 0..200_001 {
+            symlink("original", temp.path().join(format!("link-{index}"))).unwrap();
+        }
+        let report = scan(temp.path()).unwrap();
+        assert_eq!(report.entries_examined, 200_002);
+        assert_eq!(report.total_bytes, 1);
+        assert_eq!(report.skipped_symlinks, 200_001);
+        assert!(!report.limited);
     }
 
     #[test]

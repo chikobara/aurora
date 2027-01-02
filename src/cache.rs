@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-const MAX_ENTRIES: usize = 100_000;
+const MAX_THUMBNAIL_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,7 +101,6 @@ fn open_dir(path: &Path) -> Result<OwnedFd> {
 #[derive(Default)]
 struct Walk {
     seen: HashSet<(u64, u64)>,
-    visited: usize,
     limited: bool,
     errors: usize,
 }
@@ -117,11 +116,6 @@ impl Walk {
         // attacker-controlled path. Children are opened relative to its fd.
         let entries = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
         for entry in entries {
-            if self.visited >= MAX_ENTRIES {
-                self.limited = true;
-                break;
-            }
-            self.visited += 1;
             let name = match entry {
                 Ok(e) => e.file_name(),
                 Err(_) => {
@@ -168,7 +162,7 @@ impl Walk {
                 }
             } else if meta.is_file()
                 && kind.accepts(&name)
-                && self.seen.insert((meta.dev(), meta.ino()))
+                && (meta.nlink() == 1 || self.seen.insert((meta.dev(), meta.ino())))
             {
                 bytes = bytes.saturating_add(meta.len());
             }
@@ -181,10 +175,9 @@ fn review_roots(roots: Vec<(PathBuf, Kind, &'static str)>) -> CacheReport {
     let mut report = CacheReport::default();
     let mut walk = Walk::default();
     for (path, kind, reason) in roots {
-        // Each curated root gets its own finite budget. Keep the inode set
-        // across roots so shared hard links are still counted only once.
-        walk.visited = 0;
+        // Keep directory and multiply-linked file identities across roots.
         walk.limited = false;
+        walk.errors = 0;
         let dir = match open_dir(&path) {
             Ok(dir) => dir,
             Err(e)
@@ -216,8 +209,15 @@ fn review_roots(roots: Vec<(PathBuf, Kind, &'static str)>) -> CacheReport {
         let result = walk.directory(&dir, meta.dev(), 0, kind);
         if walk.limited {
             report.warnings.push(format!(
-                "Partial size for {}. Scan reached the entry or depth limit.",
+                "Partial size for {}. Directory depth limit reached.",
                 path.display()
+            ));
+        }
+        if walk.errors > 0 {
+            report.warnings.push(format!(
+                "Partial size for {}. Skipped {} unreadable or changed entries.",
+                path.display(),
+                walk.errors
             ));
         }
         match result {
@@ -231,12 +231,6 @@ fn review_roots(roots: Vec<(PathBuf, Kind, &'static str)>) -> CacheReport {
                 .warnings
                 .push(format!("Cannot read cache: {}", path.display())),
         }
-    }
-    if walk.errors > 0 {
-        report.warnings.push(format!(
-            "Skipped {} unreadable or changed entries",
-            walk.errors
-        ));
     }
     report
 }
@@ -417,6 +411,21 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "creates 100,002 directory entries"]
+    fn traverses_past_former_entry_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("original"), b"x").unwrap();
+        for index in 0..100_001 {
+            symlink("original", root.join(format!("link-{index}"))).unwrap();
+        }
+        let report = review_roots(vec![(root, Kind::Cache, "cache")]);
+        assert_eq!(report.entries[0].bytes, 1);
+        assert!(report.warnings.is_empty());
+    }
+
+    #[test]
     fn archives_are_filtered_and_linked_roots_skipped() {
         let tmp = tempfile::tempdir().unwrap();
         let archives = tmp.path().join("archives");
@@ -523,7 +532,7 @@ pub fn cleanup_thumbnails(root: &Path) -> Result<Vec<Thumbnail>> {
         }
         for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
             visited += 1;
-            if visited > MAX_ENTRIES {
+            if visited > MAX_THUMBNAIL_ENTRIES {
                 bail!("thumbnail review exceeded the 100,000 entry limit");
             }
             let entry = entry?;
