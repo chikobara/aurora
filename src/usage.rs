@@ -308,10 +308,23 @@ pub fn launch(
 /// Read existing observations without creating a database or sampling processes.
 /// A missing observation provides no evidence of inactivity.
 pub fn enrich(report: &mut crate::Report) -> Result<()> {
+    enrich_with_days(report).map(|_| ())
+}
+
+/// Calendar days with actual process samples. Explicit launches alone do not
+/// provide coverage of other applications or of the intervening days.
+pub(crate) fn enrich_with_days(report: &mut crate::Report) -> Result<Vec<u64>> {
+    let mut days = Vec::new();
     let path = database_path()?;
     apply_seen(report, &read_seen(&path)?);
     if path.exists() {
         let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if db.table_exists(None, "coverage")? {
+            days = db
+                .prepare("SELECT day FROM coverage WHERE count > 0 AND day <= ?1 ORDER BY day")?
+                .query_map([report.scanned_at / DAY], |row| row.get::<_, u64>(0))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
         if db.table_exists(None, "sources")? {
             let mut query =
                 db.prepare("SELECT package,last_seen FROM sources WHERE kind='service'")?;
@@ -338,7 +351,7 @@ pub fn enrich(report: &mut crate::Report) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(days)
 }
 
 #[derive(serde::Serialize, Default)]

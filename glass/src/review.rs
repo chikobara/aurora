@@ -328,6 +328,8 @@ impl Aurora {
                         ui,
                         if busy {
                             "Scanning…"
+                        } else if self.suggested && self.query.is_empty() && !self.orphans && !list.iter().any(|r| r.suggested) {
+                            "No inactivity suggestions. Orphan status alone is not enough. See Activity for sampling coverage."
                         } else if self.scan.as_ref().is_some_and(|s| !s.warnings.is_empty()) {
                             "No results. Check the scan notes."
                         } else {

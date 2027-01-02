@@ -57,7 +57,14 @@ fn threshold(p: &crate::Package, rules: &Rules) -> Option<u64> {
         .map(|(_, days)| *days)
 }
 
-fn apply(report: &mut Report, rules: &Rules) {
+fn apply(
+    report: &mut Report,
+    rules: &Rules,
+    sampled: &[u64],
+    hints: &std::collections::HashMap<String, u64>,
+) {
+    const DAY: u64 = 86400;
+    let today = report.scanned_at / DAY;
     for p in &mut report.packages {
         if rules.protect.contains(&p.name) {
             p.protected = true;
@@ -68,26 +75,43 @@ fn apply(report: &mut Report, rules: &Rules) {
             .snooze_until
             .get(&p.name)
             .is_some_and(|t| *t > report.scanned_at);
-        p.suggested = p.orphan && !p.protected && !ignored && !snoozed;
-        if p.suggested {
+        // A dependency graph describes other packages, not the user's intent.
+        // Keep orphan metadata visible even when the item must never be suggested.
+        p.suggested = false;
+        if p.orphan {
             p.reason
-                .push_str(" · Review dependency status separately from usage");
+                .push_str(" · Orphan status alone does not establish inactivity");
         }
-        if let Some(days) = threshold(p, rules) {
+        if !ignored
+            && !snoozed
+            && let Some(days) = threshold(p, rules)
+        {
+            let since = today.saturating_sub(days - 1);
+            let count = (sampled.len() - sampled.partition_point(|&d| d < since)) as u64;
+            let recent_sample = sampled.last().is_some_and(|&d| today.saturating_sub(d) < 7);
+            let hint = p.source == "pacman"
+                && hints
+                    .get(&p.name)
+                    .is_some_and(|&t| report.scanned_at.saturating_sub(t) < days * DAY);
             match p.last_seen {
-                Some(at)
-                    if report.scanned_at.saturating_sub(at) >= days * 86400
-                        && !ignored
-                        && !snoozed =>
-                {
-                    p.suggested = true;
-                    let elapsed = report.scanned_at.saturating_sub(at) / 86400;
-                    p.reason.push_str(&format!(" · Last observed {elapsed} days ago. Beyond {days}-day threshold, observation gaps prevent confirming inactivity"));
-                }
-                Some(_) => {}
                 None => p.reason.push_str(&format!(
                     " · {days}-day review period, insufficient usage evidence"
                 )),
+                Some(at) if report.scanned_at.saturating_sub(at) < days * DAY => {
+                    p.reason
+                        .push_str(&format!(" · Activity within the {days}-day review period"));
+                }
+                Some(_) if hint => p
+                    .reason
+                    .push_str(" · Recent shell history suggests possible use"),
+                Some(_) if !recent_sample || count < days.div_ceil(2) => {
+                    p.reason.push_str(&format!(" · Insufficient coverage ({count} of {days} days). Review requires samples on at least half the days and within the last week."));
+                }
+                Some(at) => {
+                    let elapsed = (report.scanned_at - at) / DAY;
+                    p.suggested = true;
+                    p.reason.push_str(&format!(" · Last observed {elapsed} days ago. Sampled {count} of {days} days. Short launches and observation gaps may hide activity."));
+                }
             }
         }
         if ignored {
@@ -107,9 +131,9 @@ fn apply(report: &mut Report, rules: &Rules) {
 pub fn live_scan() -> Result<Report> {
     let rules = crate::preferences::rules()?;
     let mut report = crate::packages::scan()?;
-    crate::usage::enrich(&mut report)?;
-    crate::history::enrich(&mut report)?;
-    apply(&mut report, &rules);
+    let sampled = crate::usage::enrich_with_days(&mut report)?;
+    let hints = crate::history::enrich_with_hints(&mut report)?;
+    apply(&mut report, &rules, &sampled, &hints);
     Ok(report)
 }
 
@@ -162,7 +186,12 @@ mod tests {
             }],
             ..Default::default()
         };
-        apply(&mut r, &toml::from_str("protect = ['demo']").unwrap());
+        apply(
+            &mut r,
+            &toml::from_str("protect = ['demo']").unwrap(),
+            &[],
+            &Default::default(),
+        );
         assert!(r.packages[0].protected && r.packages[0].orphan);
     }
     #[test]
@@ -179,11 +208,12 @@ mod tests {
         let rules: Rules =
             toml::from_str("[category_days]\nBrowsers=60\n[package_days]\ntest=100").unwrap();
         assert_eq!(threshold(&r.packages[0], &rules), Some(100));
-        apply(&mut r, &rules);
+        let sampled = (101..=200).collect::<Vec<_>>();
+        apply(&mut r, &rules, &sampled, &Default::default());
         assert!(!r.packages[0].suggested);
         assert!(r.packages[0].reason.contains("insufficient"));
         r.packages[0].last_seen = Some(100 * 86400);
-        apply(&mut r, &rules);
+        apply(&mut r, &rules, &sampled, &Default::default());
         assert!(r.packages[0].reason.contains("observation gaps"));
         assert!(r.packages[0].suggested);
         for text in [
@@ -191,10 +221,54 @@ mod tests {
             "protect=['test']",
             "[snooze_until]\ntest=99999999",
         ] {
-            apply(&mut r, &toml::from_str(text).unwrap());
+            apply(
+                &mut r,
+                &toml::from_str(text).unwrap(),
+                &sampled,
+                &Default::default(),
+            );
             assert!(!r.packages[0].suggested);
         }
     }
+    #[test]
+    fn orphan_status_never_overrides_activity_or_missing_evidence() {
+        let days = (111..=200).collect::<Vec<_>>();
+        let check = |last_seen, sampled: &[u64], hint: Option<u64>, rules: Rules| {
+            let mut r = Report {
+                scanned_at: 200 * 86400,
+                packages: vec![crate::Package {
+                    category: "Browsers".into(),
+                    name: "tool".into(),
+                    source: "pacman".into(),
+                    last_seen,
+                    orphan: true,
+                    suggested: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let hints = hint.map(|t| ("tool".into(), t)).into_iter().collect();
+            apply(&mut r, &rules, sampled, &hints);
+            assert!(r.packages[0].orphan);
+            r.packages[0].suggested
+        };
+        let old = Some(110 * 86400);
+        let recent = Some(199 * 86400);
+        assert!(check(old, &days, None, Rules::default()));
+        assert!(!check(None, &days, None, Rules::default()));
+        assert!(!check(recent, &days, None, Rules::default()));
+        assert!(!check(old, &days[..70], None, Rules::default()));
+        assert!(!check(old, &days[70..], None, Rules::default()));
+        assert!(!check(old, &days, recent, Rules::default()));
+        for rule in [
+            "protect=['tool']",
+            "ignore=['tool']",
+            "[snooze_until]\ntool=99999999",
+        ] {
+            assert!(!check(old, &days, None, toml::from_str(rule).unwrap()));
+        }
+    }
+
     #[test]
     fn malformed_config_is_an_error() {
         assert!(toml::from_str::<Rules>("protec = ['demo']").is_err());

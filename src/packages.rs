@@ -92,6 +92,9 @@ fn category(name: &str) -> &'static str {
         "clang",
         "rust",
         "cargo",
+        "uv",
+        "ast-grep",
+        "virtualbox",
         "git",
         "cmake",
         "llvm",
@@ -820,7 +823,7 @@ pub fn demo() -> Report {
                     explicit,
                     protected,
                     orphan,
-                    suggested: orphan,
+                    suggested: false,
                     last_seen: None,
                     category: category(name).into(),
                     reason: if orphan {

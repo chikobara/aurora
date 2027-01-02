@@ -279,8 +279,13 @@ fn apply_commands(report: &mut crate::Report, commands: &HashMap<String, u64>) {
 
 /// Read imported history without opening shell history or changing last_seen.
 pub fn enrich(report: &mut crate::Report) -> Result<()> {
-    apply_commands(report, &read_commands(&database_path()?)?);
-    Ok(())
+    enrich_with_hints(report).map(|_| ())
+}
+
+pub(crate) fn enrich_with_hints(report: &mut crate::Report) -> Result<HashMap<String, u64>> {
+    let hints = read_commands(&database_path()?)?;
+    apply_commands(report, &hints);
+    Ok(hints)
 }
 
 #[cfg(test)]

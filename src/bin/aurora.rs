@@ -95,7 +95,7 @@ enum Action {
         latest: bool,
         #[arg(long)]
         orphans: bool,
-        /// Only show review candidates based on dependency or usage evidence
+        /// Only show candidates with evidence of inactivity. Use --orphans for dependencies
         #[arg(long)]
         suggested: bool,
         /// Filter package names, ignoring case

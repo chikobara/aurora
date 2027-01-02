@@ -29,9 +29,9 @@ fn demo_scan() -> Scan {
             size: mib * 1024 * 1024,
             source: "demo".into(),
             orphan: true,
-            suggested: true,
+            suggested: false,
             category: "Libraries".into(),
-            reason: "Illustrative unused dependency".into(),
+            reason: "Illustrative orphan. Usage is unknown.".into(),
             ..Default::default()
         });
     }
@@ -39,7 +39,7 @@ fn demo_scan() -> Scan {
         if p.name == "firefox" {
             p.last_seen = Some(packages.scanned_at.saturating_sub(114 * 86400));
             p.suggested = true;
-            p.reason="Last observed 114 days ago. Your browser review period is 90 days. Check for activity outside the observation window.".into();
+            p.reason="Last observed 114 days ago. Sampled 82 of the last 90 days. Check for activity outside the observation window.".into();
         }
     }
     let cache = CacheReport {
