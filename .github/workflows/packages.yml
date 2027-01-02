@@ -159,10 +159,19 @@ jobs:
             exit 1
           fi
           case "$FORMAT" in
-            arch) pacman -R --noconfirm aurora-maintenance-gui aurora-maintenance-core ;;
-            deb) apt-get remove -y aurora-maintenance-gui aurora-maintenance-core ;;
-            rpm) dnf remove -y aurora-maintenance-gui aurora-maintenance-core ;;
+            arch) pacman -R --noconfirm aurora-maintenance-gui ;;
+            deb) apt-get remove -y aurora-maintenance-gui ;;
+            rpm) dnf remove -y aurora-maintenance-gui ;;
           esac
+          test ! -e /usr/bin/aurora-glass
+          aurora scan --demo >/dev/null
+          grep -Fx 'protect = ["example"]' "$XDG_CONFIG_HOME/aurora/rules.toml"
+          case "$FORMAT" in
+            arch) pacman -R --noconfirm aurora-maintenance-core ;;
+            deb) apt-get purge -y aurora-maintenance-core ;;
+            rpm) dnf remove -y aurora-maintenance-core ;;
+          esac
+          test ! -e /etc/xdg/autostart/aurora-tracking.desktop
           grep -Fx 'protect = ["example"]' "$XDG_CONFIG_HOME/aurora/rules.toml"
           test ! -e /usr/bin/aurora
           test ! -e /usr/bin/aurora-glass

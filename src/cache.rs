@@ -181,10 +181,10 @@ fn review_roots(roots: Vec<(PathBuf, Kind, &'static str)>) -> CacheReport {
     let mut report = CacheReport::default();
     let mut walk = Walk::default();
     for (path, kind, reason) in roots {
-        if walk.visited >= MAX_ENTRIES {
-            walk.limited = true;
-            break;
-        }
+        // Each curated root gets its own finite budget. Keep the inode set
+        // across roots so shared hard links are still counted only once.
+        walk.visited = 0;
+        walk.limited = false;
         let dir = match open_dir(&path) {
             Ok(dir) => dir,
             Err(e)
@@ -213,7 +213,14 @@ fn review_roots(roots: Vec<(PathBuf, Kind, &'static str)>) -> CacheReport {
         if !walk.seen.insert((meta.dev(), meta.ino())) {
             continue;
         }
-        match walk.directory(&dir, meta.dev(), 0, kind) {
+        let result = walk.directory(&dir, meta.dev(), 0, kind);
+        if walk.limited {
+            report.warnings.push(format!(
+                "Partial size for {}. Scan reached the entry or depth limit.",
+                path.display()
+            ));
+        }
+        match result {
             Ok(bytes) if bytes > 0 => report.entries.push(CacheEntry {
                 path,
                 bytes,
@@ -224,11 +231,6 @@ fn review_roots(roots: Vec<(PathBuf, Kind, &'static str)>) -> CacheReport {
                 .warnings
                 .push(format!("Cannot read cache: {}", path.display())),
         }
-    }
-    if walk.limited {
-        report
-            .warnings
-            .push("Cache review reached its entry or depth limit; totals may be incomplete".into());
     }
     if walk.errors > 0 {
         report.warnings.push(format!(
@@ -324,6 +326,24 @@ mod tests {
         assert_eq!(report.entries.len(), 1);
         assert_eq!(report.entries[0].bytes, 5);
         assert!(tmp.path().join("outside").exists());
+    }
+
+    #[test]
+    fn a_limited_cache_does_not_hide_system_archives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let archive = tmp.path().join("archives");
+        fs::create_dir_all(cache.join("a/".repeat(MAX_DEPTH + 1))).unwrap();
+        fs::create_dir(&archive).unwrap();
+        fs::write(archive.join("test.pkg.tar.zst"), b"abc").unwrap();
+        let result = review_roots(vec![
+            (cache, Kind::Cache, "cache"),
+            (archive.clone(), Kind::Pacman, "archive"),
+        ]);
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].path, archive);
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("/cache."));
     }
 
     #[test]
