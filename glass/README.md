@@ -1,34 +1,38 @@
 # Aurora Glass
 
-A read-only Linux desktop preview built with [rust-glass 0.5.1](https://github.com/MasterKPG/rust-glass). It shares the Aurora inventory, cache and leftover checks with the GTK app. Its separate Cargo manifest keeps the graphics dependencies out of the CLI, service and GTK packages.
+Aurora uses [rust-glass 0.5.1](https://github.com/MasterKPG/rust-glass) for its packaged Linux desktop. The separate Cargo manifest keeps graphics dependencies out of the CLI and service.
 
 ![Aurora Glass with sample data](../docs/glass-overview.png)
 
-[Watch a nine-second demo](../docs/glass-checkup.mp4)
+[Watch the walkthrough](../docs/glass-checkup.mp4) · [Build both components](../README.md#build-and-run)
 
-## Run
-
-Use Rust 1.91 or later, SQLite development files, pkg-config, a Linux graphical session and a Vulkan driver. From the repository root, start with sample data.
+For a quick demo with synthetic data, run this from the repository root with Rust 1.91 or later, SQLite development files, pkg-config and a Vulkan driver.
 
 ```sh
 cargo run --locked --manifest-path glass/Cargo.toml -- --demo
 ```
 
-Omit `--demo` to review your own computer. Choose **Start scan** or select the circular lens. You can also go straight to a category. The first visit starts a scan. Search within the category, toggle **Orphans** in Packages, and select any row to inspect the evidence. Use the motion control to reduce animations.
+## From a scan to a decision
 
-![Package review with synthetic data](../docs/glass-packages.png)
+1. **Overview** starts a package, cache and app data scan. A live scan tries the user service, then falls back to direct inventory if the service is unavailable. Check the notes when a source is incomplete.
+2. **Packages** shows usage evidence, installed size and orphan status. Use Suggested or sort by last observation. Choose Protect, Ignore or Snooze for exceptions. On Arch, preview the exact selection and choose optional dependencies individually. Preview again after changes. Confirmation and Polkit authorization are separate steps.
+3. **Caches** reports observed sizes. Select the thumbnail cache to preview specific rebuildable PNGs for a Trash move. Space becomes available only after permanent deletion. Other caches remain read-only.
+4. **App data** lists possible leftovers for manual review. Settings and personal files may still be useful. Incomplete package inventory suppresses this check.
+5. **Files** accepts an absolute folder path. Review its largest folders and files, inspect verified duplicate copies or compare similar photos side by side. Keep an independent copy of every duplicate group. In Trash, load an Aurora session and select exact entries to restore or permanently delete.
+6. **Activity** displays load, memory, battery, network totals, processes and startup items. Tracking and history sync are independent opt-ins. PATH review identifies the first executable and shadowed copies without launching them.
+7. **Rules** controls observation intervals, daily retention, category review periods and individual exceptions. Missing evidence stays unknown.
 
-## Scope
+![Comparing two synthetic photos](../docs/glass-photos.png)
 
-The preview reads the inventory directly and keeps its report in memory. It does not import history, change preferences, uninstall packages or move files. Cache sizes are observations, not estimates of guaranteed savings. If a source is incomplete, check the scan notes in the review pane. App data review is skipped for an incomplete package inventory. Continue using the GTK client for storage maps, duplicate review, photos, activity and confirmed changes.
+![Sample resource charts](../docs/glass-activity.png)
 
 ## Test
 
-Run these commands from the repository root. The Vulkan test drives the UI with synthetic clicks and text input. It writes screenshots under `glass/target`.
+The Vulkan test drives the UI with synthetic clicks and text input. It writes screenshots under `glass/target`.
 
 ```sh
 cargo test --locked --manifest-path glass/Cargo.toml
 cargo test --locked --manifest-path glass/Cargo.toml render_demo -- --ignored
 ```
 
-The optional `record_demo` test also requires FFmpeg with libx264. It creates a silent demo recording using synthetic data. The separate `live_inventory` test reads the local inventory and only prints counts.
+The optional `record_demo` test uses FFmpeg with libx264 to record the synthetic walkthrough. The separate `live_inventory` test reads the local inventory, prints counts and may save a scan snapshot through the service.
