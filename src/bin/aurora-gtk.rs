@@ -674,6 +674,7 @@ fn demo_storage(root: PathBuf) -> aurora::storage::StorageReport {
         issue_count: 0,
         issues: vec![],
         folders,
+        old_files: vec![],
         large_files: vec![FileSize {
             path: paths[0].clone(),
             bytes: gib,

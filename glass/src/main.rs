@@ -33,6 +33,8 @@ struct Aurora {
     query: String,
     orphans: bool,
     suggested: bool,
+    updates_only: bool,
+    resources_only: bool,
     cache_actions: cache_actions::CacheActions,
     disk: Option<(u64, u64)>,
     scan: Option<data::Scan>,
@@ -58,6 +60,8 @@ impl Aurora {
             query: String::new(),
             orphans: false,
             suggested: false,
+            updates_only: false,
+            resources_only: false,
             cache_actions: Default::default(),
             disk: data::disk(demo),
             scan: None,
@@ -121,6 +125,8 @@ impl Aurora {
         self.query.clear();
         self.orphans = false;
         self.suggested = false;
+        self.updates_only = false;
+        self.resources_only = false;
         self.detail = None;
         if (1..=3).contains(&tab) && self.scan.is_none() {
             self.start(time);
@@ -462,9 +468,16 @@ impl Aurora {
                 |ui| {
                     if ui
                         .add(
-                            Button::new(&format!("Review {suggested} suggestions"))
-                                .large()
-                                .width(205.),
+                            Button::new(&format!(
+                                "Review {suggested} {}",
+                                if suggested == 1 {
+                                    "suggestion"
+                                } else {
+                                    "suggestions"
+                                }
+                            ))
+                            .large()
+                            .width(205.),
                         )
                         .clicked()
                     {
@@ -483,9 +496,10 @@ impl Aurora {
             let sub = match &self.scan {
                 Some(s) => match i {
                     0 => format!(
-                        "{} installed · {} orphans",
+                        "{} installed · {} orphans · {} updates",
                         s.packages.packages.len(),
-                        s.packages.packages.iter().filter(|p| p.orphan).count()
+                        s.packages.packages.iter().filter(|p| p.orphan).count(),
+                        s.updates.entries.len()
                     ),
                     1 => format!(
                         "{} in {} locations",
@@ -497,7 +511,11 @@ impl Aurora {
                         ),
                         s.cache.entries.len()
                     ),
-                    _ => format!("{} possible leftovers", s.leftovers.len()),
+                    _ => format!(
+                        "{} leftovers · {} locations",
+                        s.leftovers.len(),
+                        s.resources.entries.len()
+                    ),
                 },
                 None => [
                     "Installed and orphaned",

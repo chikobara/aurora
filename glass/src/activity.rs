@@ -14,7 +14,7 @@ struct SettingsView {
     service: String,
 }
 enum Message {
-    Snapshot(aurora::performance::Snapshot, (f64, f64, f64)),
+    Snapshot(aurora::performance::Snapshot),
     Settings(SettingsView),
     Paths(Vec<aurora::commands::Installation>),
     Done(String),
@@ -40,8 +40,7 @@ fn settings_view() -> ResultMessage {
 pub(super) struct Activity {
     page: usize,
     snapshot: Option<aurora::performance::Snapshot>,
-    metrics: Option<(f64, f64, f64)>,
-    load_history: Vec<f64>,
+    cpu_history: Vec<f64>,
     settings: Option<SettingsView>,
     paths: Vec<aurora::commands::Installation>,
     command: String,
@@ -70,7 +69,7 @@ impl Activity {
         self.last_read = Some(Instant::now());
         self.task(|| {
             let snap = aurora::performance::snapshot().map_err(|e| format!("{e:#}"))?;
-            Ok(Message::Snapshot(snap, aurora::metrics()))
+            Ok(Message::Snapshot(snap))
         });
     }
     fn poll(&mut self, ctx: &mut Context) {
@@ -79,12 +78,15 @@ impl Activity {
         };
         ctx.request_repaint_after(Duration::from_millis(100));
         match rx.try_recv() {
-            Ok(Ok(Message::Snapshot(s, m))) => {
+            Ok(Ok(Message::Snapshot(s))) => {
+                if let Some(cpu) = s.cpu_percent {
+                    self.cpu_history.push(cpu);
+                } else {
+                    self.cpu_history.clear();
+                }
                 self.snapshot = Some(s);
-                self.metrics = Some(m);
-                self.load_history.push(m.0);
-                if self.load_history.len() > 32 {
-                    self.load_history.remove(0);
+                if self.cpu_history.len() > 32 {
+                    self.cpu_history.remove(0);
                 }
             }
             Ok(Ok(Message::Settings(s))) => {
@@ -117,16 +119,20 @@ impl Activity {
                     name: "Firefox".into(),
                     pid: 2401,
                     bytes: 1_420_000_000,
+                    memory_heavy: true,
+                    ..Default::default()
                 },
                 aurora::performance::Process {
                     name: "Code".into(),
                     pid: 3512,
                     bytes: 840_000_000,
+                    ..Default::default()
                 },
                 aurora::performance::Process {
                     name: "Syncthing".into(),
                     pid: 1872,
                     bytes: 120_000_000,
+                    ..Default::default()
                 },
             ],
             startup: vec![
@@ -137,10 +143,27 @@ impl Activity {
             battery_percent: Some(82),
             network_rx: 3_900_000_000,
             network_tx: 620_000_000,
+            network_available: true,
+            processes_available: true,
+            io_wait: vec![aurora::performance::Process {
+                name: "backup".into(),
+                pid: 4901,
+                bytes: 42 * 1024 * 1024,
+                persistent_io_wait: true,
+                ..Default::default()
+            }],
+            cpu_percent: Some(31.),
+            load_1m: Some(0.83),
+            memory_used_bytes: Some((9.2 * 1073741824.) as u64),
+            memory_total_bytes: Some(16 * 1073741824),
+            user_services: Some(aurora::performance::UserServices {
+                active: 12,
+                failed: 1,
+                failed_names: vec!["example.service".into()],
+            }),
         });
-        self.metrics = Some((0.83, 9.2, 16.));
-        if self.load_history.is_empty() {
-            self.load_history = vec![0.42, 0.51, 0.47, 0.62, 0.58, 0.71, 0.65, 0.79, 0.73, 0.83];
+        if self.cpu_history.is_empty() {
+            self.cpu_history = vec![18., 24., 21., 28., 25., 34., 27., 36., 29., 31.];
         }
         self.settings = Some(SettingsView {
             settings: Default::default(),
@@ -159,7 +182,7 @@ impl Activity {
             self.message = None;
             self.last_read = None;
             self.snapshot = None;
-            self.load_history.clear();
+            self.cpu_history.clear();
             self.settings = None;
             self.paths.clear();
             if demo {
@@ -260,9 +283,13 @@ impl Activity {
             });
     }
     fn resource_cards(&self, ui: &mut Ui) {
-        let Some((load, used, total)) = self.metrics else {
+        let Some(snapshot) = &self.snapshot else {
             return;
         };
+        let cpu = snapshot.cpu_percent;
+        let memory = snapshot.memory_used_bytes.zip(snapshot.memory_total_bytes);
+        let ratio =
+            memory.and_then(|(used, total)| (total > 0).then_some(used as f64 / total as f64));
         let width = ui.available_width();
         let row = ui.allocate(vec2(width, 124.));
         let gap = 10.;
@@ -280,7 +307,7 @@ impl Activity {
         label(
             ui,
             a.min + vec2(13., 19.),
-            "System load",
+            "CPU utilization",
             14.,
             Weight::Medium,
             INK,
@@ -289,29 +316,25 @@ impl Activity {
         label(
             ui,
             a.min + vec2(13., 39.),
-            &format!("{load:.2}"),
+            &cpu.map(|n| format!("{n:.0}%"))
+                .unwrap_or_else(|| "Unavailable".into()),
             23.,
             Weight::Semibold,
             INK,
             cw - 26.,
         );
         let plot = rect(a.min.x + 14., a.min.y + 77., cw - 28., 30.);
-        let max = self
-            .load_history
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .fold(1.0_f64, f64::max);
+        let max = 100.0;
         ui.painter().line(
             plot.min + vec2(0., plot.height()),
             plot.max,
             1.,
             Color::white(0.18),
         );
-        let n = self.load_history.len();
+        let n = self.cpu_history.len();
         if n > 1 {
             let point = |i: usize| {
-                let value = self.load_history[i].max(0.).min(max) / max;
+                let value = self.cpu_history[i].max(0.).min(max) / max;
                 plot.min
                     + vec2(
                         plot.width() * i as f32 / (n - 1) as f32,
@@ -344,11 +367,9 @@ impl Activity {
         label(
             ui,
             b.min + vec2(13., 39.),
-            &if total > 0. {
-                format!("{:.0}%", 100. * used / total)
-            } else {
-                "Unavailable".into()
-            },
+            &ratio
+                .map(|r| format!("{:.0}%", 100. * r))
+                .unwrap_or_else(|| "Unavailable".into()),
             23.,
             Weight::Semibold,
             INK,
@@ -356,11 +377,7 @@ impl Activity {
         );
         let bar = rect(b.min.x + 14., b.min.y + 80., cw - 28., 7.);
         ui.painter().fill(bar, Corner::Capsule, Color::white(0.16));
-        let ratio = if total > 0. {
-            (used / total).clamp(0., 1.) as f32
-        } else {
-            0.
-        };
+        let ratio = ratio.unwrap_or(0.).clamp(0., 1.) as f32;
         if ratio > 0. {
             ui.painter().fill(
                 rect(bar.min.x, bar.min.y, bar.width() * ratio, 7.),
@@ -371,7 +388,15 @@ impl Activity {
         label(
             ui,
             b.min + vec2(13., 94.),
-            &format!("{used:.1} / {total:.1} GiB"),
+            &memory
+                .map(|(used, total)| {
+                    format!(
+                        "{:.1} / {:.1} GiB",
+                        used as f64 / 1073741824.,
+                        total as f64 / 1073741824.
+                    )
+                })
+                .unwrap_or_else(|| "Reading unavailable".into()),
             13.,
             Weight::Regular,
             Color::white(0.7),
@@ -441,10 +466,19 @@ impl Activity {
             "Live readings · refreshes every 5 seconds"
         });
         ui.space(12.);
-        if let Some((_, used, total)) = self.metrics {
+        if self.snapshot.is_some() {
             self.resource_cards(ui);
-            ui.caption("Load is the one-minute average · chart shows recent readings.");
-            if total > 0. && used / total >= 0.9 {
+            ui.caption("CPU chart shows recent utilization samples across all cores.");
+            if let Some(s) = &self.snapshot
+                && let Some(load) = s.load_1m
+            {
+                ui.caption(&format!("One-minute load average · {load:.2}"));
+            }
+            if let Some(s) = &self.snapshot
+                && let Some((used, total)) = s.memory_used_bytes.zip(s.memory_total_bytes)
+                && total > 0
+                && used as f64 / total as f64 >= 0.9
+            {
                 ui.styled_text(
                     "Memory usage is at least 90%. Review the processes below.",
                     TextStyle::new(15.),
@@ -461,22 +495,62 @@ impl Activity {
             });
             return;
         };
-        ui.horizontal(|ui| {
-            ui.strong(&format!("Received  {}", aurora::human(s.network_rx)));
-            ui.strong(&format!("Sent  {}", aurora::human(s.network_tx)));
-        });
-        ui.caption("Network totals since interface start, excluding loopback.");
+        if s.network_available {
+            ui.horizontal(|ui| {
+                ui.strong(&format!("Received  {}", aurora::human(s.network_rx)));
+                ui.strong(&format!("Sent  {}", aurora::human(s.network_tx)));
+            });
+            ui.caption("Network totals since interface start, excluding loopback.");
+        } else {
+            ui.caption("Network totals unavailable.");
+        }
         ui.space(14.);
         ui.subheading("Top processes");
         ui.caption("Current user · resident memory");
-        if s.processes.is_empty() {
+        if !s.processes_available {
+            ui.secondary("Process information unavailable.");
+        } else if s.processes.is_empty() {
             ui.secondary("No readable processes found.");
         }
         for p in &s.processes {
             ui.horizontal(|ui| {
                 ui.label(&format!("{}  ·  PID {}", p.name, p.pid));
                 ui.caption(&aurora::human(p.bytes));
+                if p.memory_heavy {
+                    ui.styled_text("High memory", TextStyle::new(13.), WARN);
+                }
             });
+        }
+        ui.caption("High memory indicates at least 1 GiB resident memory.");
+        ui.space(14.);
+        ui.subheading("Possible I/O waits");
+        ui.caption(
+            "Processes in uninterruptible sleep in two readings 150 ms apart. This can be normal.",
+        );
+        if !s.processes_available {
+            ui.secondary("Process state unavailable.");
+        } else if s.io_wait.is_empty() {
+            ui.secondary("No persistent waits observed in this sample.");
+        } else {
+            for p in &s.io_wait {
+                ui.label(&format!("{} · PID {}", p.name, p.pid));
+            }
+        }
+        ui.space(14.);
+        ui.subheading("User services");
+        if let Some(services) = &s.user_services {
+            ui.label(&format!(
+                "{} active · {} failed",
+                services.active, services.failed
+            ));
+            for name in &services.failed_names {
+                ui.styled_text(name, TextStyle::new(15.), WARN);
+            }
+            if services.failed > services.failed_names.len() {
+                ui.caption("Additional failed services are omitted.");
+            }
+        } else {
+            ui.secondary("User service status unavailable.");
         }
         ui.space(14.);
         ui.subheading("Startup review");

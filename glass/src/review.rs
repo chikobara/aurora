@@ -8,6 +8,8 @@ pub(crate) struct Entry {
     bytes: u64,
     orphan: bool,
     suggested: bool,
+    update: bool,
+    resource: bool,
     path: Option<std::path::PathBuf>,
     search: String,
     last_seen: Option<u64>,
@@ -29,6 +31,8 @@ impl Entry {
             bytes,
             orphan: false,
             suggested: false,
+            update: false,
+            resource: false,
             path: Some(path.to_owned()),
             last_seen: None,
             package_index: None,
@@ -36,18 +40,48 @@ impl Entry {
     }
 }
 pub(crate) fn index(s: &data::Scan) -> [Vec<Entry>; 3] {
+    let versions: std::collections::HashMap<_, _> = s
+        .updates
+        .entries
+        .iter()
+        .map(|u| {
+            (
+                (
+                    if u.source == "apt" {
+                        "dpkg"
+                    } else {
+                        u.source.as_str()
+                    },
+                    u.name.as_str(),
+                ),
+                u.available.as_str(),
+            )
+        })
+        .collect();
     let mut groups: [Vec<Entry>; 3] = [
         s.packages
             .packages
             .iter()
             .enumerate()
             .map(|(index, p)| {
+                let available = versions
+                    .get(&(p.source.as_str(), p.name.as_str()))
+                    .or_else(|| {
+                        if p.source != "dpkg" {
+                            return None;
+                        }
+                        p.name
+                            .split_once(':')
+                            .and_then(|(name, _)| versions.get(&("dpkg", name)))
+                    });
                 let flag = if p.protected {
                     "Protected"
                 } else if p.orphan {
                     "Orphan"
                 } else if p.suggested {
                     "Review"
+                } else if available.is_some() {
+                    "Update"
                 } else if p.explicit {
                     "Explicit"
                 } else {
@@ -56,7 +90,16 @@ pub(crate) fn index(s: &data::Scan) -> [Vec<Entry>; 3] {
                 Entry {
                     name: p.name.clone(),
                     subtitle: format!("{}  ·  {}  ·  {}", p.source, p.version, flag),
-                    evidence: format!("{}\n\n{}", p.category, p.reason),
+                    evidence: format!(
+                        "{}{}\n\n{}",
+                        p.category,
+                        available.map_or(String::new(), |v| format!(
+                            "\nCached update · {v}. Check with the package manager."
+                        )),
+                        p.reason
+                    ),
+                    update: available.is_some(),
+                    resource: false,
                     bytes: p.size,
                     orphan: p.orphan,
                     suggested: p.suggested,
@@ -75,6 +118,11 @@ pub(crate) fn index(s: &data::Scan) -> [Vec<Entry>; 3] {
         s.leftovers
             .iter()
             .map(|e| Entry::file(&e.path, e.bytes, &e.reason))
+            .chain(s.resources.entries.iter().map(|e| {
+                let mut item = Entry::file(&e.path, e.bytes, &e.reason);
+                item.resource = true;
+                item
+            }))
             .collect(),
     ];
     for rows in &mut groups {
@@ -153,7 +201,9 @@ impl Aurora {
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                (!self.orphans || r.orphan)
+                (tab != 3 || self.resources_only == r.resource)
+                    && (!self.updates_only || r.update)
+                    && (!self.orphans || r.orphan)
                     && (!self.suggested || r.suggested)
                     && r.search.contains(&needle)
             })
@@ -208,10 +258,20 @@ impl Aurora {
                 if tab == 1 {
                     ui.horizontal(|ui| {
                         if ui
+                            .add(Button::new("Updates").selected(self.updates_only))
+                            .clicked()
+                        {
+                            self.updates_only = !self.updates_only;
+                            self.suggested = false;
+                            self.detail = None;
+                            reset = true;
+                        }
+                        if ui
                             .add(Button::new("Suggested").selected(self.suggested))
                             .clicked()
                         {
                             self.suggested = !self.suggested;
+                            self.updates_only = false;
                             self.detail = None;
                             reset = true;
                         }
@@ -226,6 +286,22 @@ impl Aurora {
                             self.actions.by_inactivity = !self.actions.by_inactivity;
                             self.detail = None;
                             reset = true;
+                        }
+                    });
+                }
+                if tab == 3 {
+                    ui.horizontal(|ui| {
+                        for (resources, title) in
+                            [(false, "Possible leftovers"), (true, "Storage locations")]
+                        {
+                            if ui
+                                .add(Button::new(title).selected(self.resources_only))
+                                .clicked()
+                            {
+                                self.resources_only = resources;
+                                self.detail = None;
+                                reset = true;
+                            }
                         }
                     });
                 }
@@ -333,14 +409,29 @@ impl Aurora {
                             if let Some(error) = &self.error {
                                 note(ui, error, 14., Color::ORANGE);
                             }
-                            if let Some(s) = &self.scan
-                                && !s.warnings.is_empty()
-                            {
-                                ui.heading("Scan notes");
-                                for msg in &s.warnings {
-                                    note(ui, msg, 14., Color::ORANGE);
+                            if let Some(s) = &self.scan {
+                                let notes = match tab {
+                                    1 => [
+                                        s.packages.warnings.as_slice(),
+                                        s.updates.warnings.as_slice(),
+                                    ]
+                                    .concat(),
+                                    2 => s.cache.warnings.clone(),
+                                    _ if self.resources_only => s.resources.warnings.clone(),
+                                    _ => s
+                                        .warnings
+                                        .iter()
+                                        .filter(|w| w.starts_with("App data"))
+                                        .cloned()
+                                        .collect(),
+                                };
+                                if !notes.is_empty() {
+                                    ui.heading("Scan notes");
+                                    for msg in &notes {
+                                        note(ui, msg, 14., Color::ORANGE);
+                                    }
+                                    ui.separator();
                                 }
-                                ui.separator();
                             }
                             if let Some(row) = chosen.and_then(|i| list.get(i)) {
                                 evidence(ui, row, tab, icon, tint);

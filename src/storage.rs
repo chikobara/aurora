@@ -58,6 +58,8 @@ pub struct StorageReport {
     pub issues: Vec<String>,
     pub folders: Vec<FolderSize>,
     pub large_files: Vec<FileSize>,
+    #[serde(default)]
+    pub old_files: Vec<FileSize>,
     pub duplicates: Vec<DuplicateGroup>,
     pub cleanup: Vec<CleanupPreview>,
 }
@@ -201,6 +203,7 @@ pub fn scan(root: &Path) -> Result<StorageReport> {
         issues: vec![],
         folders: vec![],
         large_files: vec![],
+        old_files: vec![],
         duplicates: vec![],
         cleanup: vec![],
     };
@@ -212,6 +215,10 @@ pub fn scan(root: &Path) -> Result<StorageReport> {
     let mut folders: BTreeMap<PathBuf, u64> = BTreeMap::new();
     let mut sizes: HashMap<u64, Vec<Candidate>> = HashMap::new();
     let mut large = Vec::new();
+    let cutoff = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        .saturating_sub(365 * 86400) as i64;
     'walk: while let Some((dir, depth)) = stack.pop() {
         // Check for directory replacement before opening it.
         match (fs::symlink_metadata(&dir), dir.canonicalize()) {
@@ -287,6 +294,18 @@ pub fn scan(root: &Path) -> Result<StorageReport> {
                     *n = n.saturating_add(bytes);
                     parent = p.parent();
                 }
+                if m.mtime() > 0 && m.mtime() <= cutoff {
+                    r.old_files.push(FileSize {
+                        path: path.clone(),
+                        bytes,
+                    });
+                    if r.old_files.len() >= TOP_FILES * 2 {
+                        r.old_files.sort_unstable_by(|a, b| {
+                            b.bytes.cmp(&a.bytes).then(a.path.cmp(&b.path))
+                        });
+                        r.old_files.truncate(TOP_FILES);
+                    }
+                }
                 large.push(FileSize {
                     path: path.clone(),
                     bytes,
@@ -314,6 +333,9 @@ pub fn scan(root: &Path) -> Result<StorageReport> {
     large.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then(a.path.cmp(&b.path)));
     large.truncate(TOP_FILES);
     r.large_files = large;
+    r.old_files
+        .sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then(a.path.cmp(&b.path)));
+    r.old_files.truncate(TOP_FILES);
     let mut folder_list: Vec<_> = folders
         .iter()
         .map(|(path, bytes)| FolderSize {
@@ -453,6 +475,10 @@ pub fn summary(report: &StorageReport) -> String {
     }
     s.push_str("\nLargest files\n");
     for file in &report.large_files {
+        s.push_str(&format!("  {}  {}\n", file.bytes, file.path.display()));
+    }
+    s.push_str("\nLargest files unchanged for at least 365 days (age is not proof of disuse)\n");
+    for file in &report.old_files {
         s.push_str(&format!("  {}  {}\n", file.bytes, file.path.display()));
     }
     s.push_str("\nVerified duplicate groups\n");

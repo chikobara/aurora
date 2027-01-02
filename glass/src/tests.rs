@@ -41,6 +41,10 @@ fn render_demo() {
     capture(&mut h, &mut a, "packages");
     click(&mut h, &mut a, 220., 381.);
     assert_eq!(a.entries[0][a.detail.unwrap()].name, "linux");
+    click(&mut h, &mut a, 125., 260.);
+    assert!(a.updates_only);
+    click(&mut h, &mut a, 125., 260.);
+    assert!(!a.updates_only);
     click(&mut h, &mut a, 900., 136.);
     assert!(a.orphans);
     click(&mut h, &mut a, 546., 136.);
@@ -53,6 +57,9 @@ fn render_demo() {
     click(&mut h, &mut a, 560., 50.);
     assert_eq!(a.tab, 3);
     capture(&mut h, &mut a, "data");
+    click(&mut h, &mut a, 335., 258.);
+    assert!(a.resources_only);
+    capture(&mut h, &mut a, "resources");
     for (i, name) in ["files", "activity", "rules"].into_iter().enumerate() {
         click(&mut h, &mut a, 637. + 77. * i as f32, 52.);
         assert_eq!(a.tab, i + 4);

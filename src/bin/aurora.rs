@@ -57,6 +57,17 @@ enum Trash {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Review available versions in existing offline package indexes
+    Updates,
+    /// Inspect logs, installers, local models, backups and development data
+    Resources,
+    /// Review selected personal files under Downloads, Documents or Backups
+    Personal {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        apply: bool,
+    },
     /// Review or change observation settings, thresholds and exceptions
     Policy {
         #[command(subcommand)]
@@ -68,6 +79,9 @@ enum Action {
         paths: Vec<PathBuf>,
         #[arg(long, requires = "paths")]
         apply: bool,
+        /// Permanently clear only verified thumbnail files after typing DELETE
+        #[arg(long, requires = "apply")]
+        permanent: bool,
     },
     /// Inventory packages through the shared session service
     Scan {
@@ -290,7 +304,70 @@ fn main() -> Result<()> {
             apply,
         } => review(packages, include, apply, cli.json)?,
         Action::Policy { command } => policy::run(&command, cli.json)?,
+        Action::Updates => {
+            let r = aurora::updates::review();
+            if cli.json {
+                return print_json(&r);
+            }
+            for warning in r.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            println!(
+                "{} updates from cached indexes. Check the package manager before upgrading.",
+                r.entries.len()
+            );
+            for e in r.entries {
+                println!(
+                    "{} · {} · {} → {}",
+                    e.source, e.name, e.current, e.available
+                );
+            }
+        }
+        Action::Resources => {
+            let r = aurora::cache::resources()?;
+            if cli.json {
+                return print_json(&r);
+            }
+            for warning in r.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            for e in r.entries {
+                println!("{} · {:?} · {}", human(e.bytes), e.path, e.reason);
+            }
+        }
+        Action::Personal { paths, apply } => {
+            let paths = paths
+                .into_iter()
+                .map(std::path::absolute)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let plan = cleanup::prepare_personal(&paths)?;
+            if cli.json {
+                if apply {
+                    bail!("Use interactive review without --json");
+                }
+                return print_json(&plan);
+            }
+            println!(
+                "Personal files may have no other copy. Moving them to Trash frees no immediate space."
+            );
+            for item in &plan.items {
+                println!("Move to Trash · {:?} · {}", item.path, human(item.bytes));
+            }
+            if apply {
+                confirm("TRASH")?;
+                let result = cleanup::commit_personal(&plan)?;
+                println!(
+                    "Moved {} files to Trash. Session {}",
+                    result.moved.len(),
+                    result.session
+                );
+                for warning in result.skipped.iter().chain(result.warnings.iter()) {
+                    eprintln!("{warning:?}");
+                }
+            }
+        }
         Action::Thumbnails {
+            permanent,
             directory,
             paths,
             apply,
@@ -317,10 +394,22 @@ fn main() -> Result<()> {
                 }
                 return print_json(&plan);
             }
+            let action = if permanent {
+                "Permanently delete"
+            } else {
+                "Move to Trash"
+            };
             for item in &plan.items {
-                println!("Move to Trash · {:?} · {}", item.path, human(item.bytes));
+                println!("{action} · {:?} · {}", item.path, human(item.bytes));
             }
-            if apply {
+            if permanent {
+                println!("Delete these thumbnails permanently. This cannot be undone.");
+                confirm("DELETE")?;
+                println!(
+                    "Deleted {} verified thumbnails.",
+                    cleanup::purge_cache(&plan)?
+                );
+            } else if apply {
                 confirm("TRASH")?;
                 let result = cleanup::commit_cache(&plan)?;
                 println!(
@@ -511,16 +600,56 @@ fn main() -> Result<()> {
             if cli.json {
                 return print_json(&a);
             }
+            let pct =
+                |v: Option<f64>| v.map_or_else(|| "unavailable".into(), |n| format!("{n:.0}%"));
             println!(
-                "Network received {} · sent {} · Battery {}",
-                human(a.network_rx),
-                human(a.network_tx),
-                a.battery_percent
-                    .map(|n| format!("{n}%"))
-                    .unwrap_or_else(|| "unavailable".into())
+                "CPU {} · Battery {}",
+                pct(a.cpu_percent),
+                pct(a.battery_percent.map(f64::from))
             );
+            if let Some((used, total)) = a.memory_used_bytes.zip(a.memory_total_bytes) {
+                println!("Memory {} of {}", human(used), human(total));
+            } else {
+                println!("Memory unavailable");
+            }
+            if a.network_available {
+                println!(
+                    "Received {} · Sent {}",
+                    human(a.network_rx),
+                    human(a.network_tx)
+                );
+            } else {
+                println!("Network counters unavailable");
+            }
+            if let Some(services) = a.user_services {
+                println!(
+                    "User services · {} active · {} failed",
+                    services.active, services.failed
+                );
+                for name in services.failed_names {
+                    println!("Failed service · {name}");
+                }
+            } else {
+                println!("User service status unavailable");
+            }
+            if !a.processes_available {
+                println!("Process readings unavailable");
+            }
             for p in a.processes {
-                println!("{} · {} · {}", p.pid, p.name, human(p.bytes));
+                println!(
+                    "{} · {} · {}{}",
+                    p.pid,
+                    p.name,
+                    human(p.bytes),
+                    if p.memory_heavy {
+                        " · high memory"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            for p in a.io_wait {
+                println!("{} · {} · I/O wait in two readings", p.pid, p.name);
             }
             for entry in a.startup {
                 println!("Startup entry · {entry}");

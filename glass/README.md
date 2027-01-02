@@ -15,11 +15,11 @@ cargo run --locked --manifest-path glass/Cargo.toml -- --demo
 ## From a scan to a decision
 
 1. **Overview** starts a package, cache and app data scan. A live scan tries the user service, then falls back to direct inventory if the service is unavailable. Check the notes when a source is incomplete.
-2. **Packages** shows usage evidence, installed size and orphan status. Use Suggested or sort by last observation. Choose Protect, Ignore or Snooze for exceptions. On Arch, preview the exact selection and choose optional dependencies individually. Preview again after changes. Confirmation and Polkit authorization are separate steps.
-3. **Caches** reports observed sizes. Select the thumbnail cache to preview specific rebuildable PNGs for a Trash move. Space becomes available only after permanent deletion. Other caches remain read-only.
-4. **App data** lists possible leftovers for manual review. Settings and personal files may still be useful. Incomplete package inventory suppresses this check.
-5. **Files** accepts an absolute folder path. Review its largest folders and files, inspect verified duplicate copies or compare similar photos side by side. Keep an independent copy of every duplicate group. In Trash, load an Aurora session and select exact entries to restore or permanently delete.
-6. **Activity** displays load, memory, battery, network totals, processes and startup items. Tracking and history sync are independent opt-ins. PATH review identifies the first executable and shadowed copies without launching them.
+2. **Packages** shows usage evidence, installed size and orphan status. Use Suggested, inspect cached Updates or sort by last observation. Choose Protect, Ignore or Snooze for exceptions. On Arch, preview the exact selection and choose optional dependencies individually. Preview again after changes. Confirmation and Polkit authorization are separate steps.
+3. **Caches** reports observed sizes. Select the thumbnail cache to preview specific rebuildable PNGs for a Trash move. For permanent cleanup of those verified thumbnails, select Delete permanently and type `DELETE`. Other caches remain read-only.
+4. **App data** lists possible leftovers for manual review. Settings and personal files may still be useful. Incomplete package inventory suppresses this check. Storage locations lists local models, logs, development data, Trash and downloads separately.
+5. **Files** accepts an absolute folder path. Review large or older files, prepare a recoverable Trash move for selected personal files, inspect verified duplicate copies or compare similar photos side by side. Keep an independent copy of every duplicate group. In Trash, load an Aurora session and select exact entries to restore or permanently delete.
+6. **Activity** displays CPU utilization, memory, battery, network totals, processes, startup items and user services. Tracking and history sync are independent opt-ins. PATH review identifies the first executable and shadowed copies without launching them.
 7. **Rules** controls observation intervals, daily retention, category review periods and individual exceptions. Missing evidence stays unknown.
 
 ![Comparing two synthetic photos](../docs/glass-photos.png)

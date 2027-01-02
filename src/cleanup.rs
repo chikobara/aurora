@@ -1310,6 +1310,12 @@ pub struct CacheItem {
     pub bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionKind {
+    Thumbnail,
+    Personal,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CachePlan {
     pub items: Vec<CacheItem>,
@@ -1321,6 +1327,8 @@ pub struct CachePlan {
     stamps: Vec<Stamp>,
     #[serde(skip)]
     sealed: Vec<CacheItem>,
+    #[serde(skip)]
+    kind: SelectionKind,
 }
 
 fn thumbnail_stamp(path: &Path, home: &Path, trash: &Path) -> Result<Stamp> {
@@ -1365,6 +1373,7 @@ fn prepare_cache_at(home: &Path, trash: &Path, paths: &[PathBuf]) -> Result<Cach
         home: home.into(),
         trash: trash.into(),
         stamps,
+        kind: SelectionKind::Thumbnail,
     })
 }
 
@@ -1374,12 +1383,141 @@ pub fn prepare_cache(paths: &[PathBuf]) -> Result<CachePlan> {
     prepare_cache_at(&home, &trash, paths)
 }
 
+// Personal moves are limited to ordinary files in familiar user folders.
+// The existing safe_path check excludes hidden components and sensitive names.
+fn personal_stamp(path: &Path, home: &Path, trash: &Path) -> Result<Stamp> {
+    if !safe_path(path, home, trash)
+        || !["Downloads", "Documents", "Backups"]
+            .iter()
+            .any(|name| path.starts_with(home.join(name)))
+    {
+        bail!("not an allowed personal file: {}", path.display());
+    }
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let allowed = [
+        ".deb",
+        ".rpm",
+        ".appimage",
+        ".exe",
+        ".msi",
+        ".dmg",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".xz",
+        ".7z",
+        ".bak",
+        ".backup",
+        ".pdf",
+        ".docx",
+        ".odt",
+        ".txt",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".mp4",
+        ".mov",
+    ];
+    if !allowed.iter().any(|suffix| lower.ends_with(suffix))
+        || [
+            "credential",
+            "secret",
+            "password",
+            "keyring",
+            "wallet",
+            "token",
+            "private_key",
+            "private-key",
+            "id_rsa",
+            "id_ed25519",
+            "keystore",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        bail!("unsupported or sensitive personal file: {}", path.display());
+    }
+    let (_, file, stamp) = open_regular(path)?;
+    let meta = file.metadata()?;
+    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+        bail!("personal file ownership or permissions are unsafe");
+    }
+    Ok(stamp)
+}
+fn selection_stamp(path: &Path, home: &Path, trash: &Path, kind: SelectionKind) -> Result<Stamp> {
+    match kind {
+        SelectionKind::Thumbnail => thumbnail_stamp(path, home, trash),
+        SelectionKind::Personal => personal_stamp(path, home, trash),
+    }
+}
+fn prepare_selection_at(
+    home: &Path,
+    trash: &Path,
+    paths: &[PathBuf],
+    kind: SelectionKind,
+) -> Result<CachePlan> {
+    if kind == SelectionKind::Thumbnail {
+        return prepare_cache_at(home, trash, paths);
+    }
+    if paths.is_empty()
+        || paths.len() > 1000
+        || !trash.starts_with(home)
+        || paths.iter().collect::<HashSet<_>>().len() != paths.len()
+    {
+        bail!("select between 1 and 1000 distinct personal files");
+    }
+    let mut items = vec![];
+    let mut stamps = vec![];
+    for path in paths {
+        let stamp = personal_stamp(path, home, trash)?;
+        items.push(CacheItem {
+            path: path.clone(),
+            bytes: stamp.size,
+        });
+        stamps.push(stamp);
+    }
+    Ok(CachePlan {
+        sealed: items.clone(),
+        items,
+        home: home.into(),
+        trash: trash.into(),
+        stamps,
+        kind,
+    })
+}
+
+/// Preview explicitly selected ordinary personal files for a recoverable Trash move.
+pub fn prepare_personal(paths: &[PathBuf]) -> Result<CachePlan> {
+    let (home, trash) = locations()?;
+    prepare_selection_at(&home, &trash, paths, SelectionKind::Personal)
+}
+
+/// Move a personal-file plan to managed Trash. Permanent cleanup is unavailable.
+pub fn commit_personal(plan: &CachePlan) -> Result<Outcome> {
+    if plan.kind != SelectionKind::Personal {
+        bail!("not a personal-file plan");
+    }
+    commit_selection(plan)
+}
+
 /// Move only the unchanged, explicitly selected thumbnails to a managed Trash session.
 pub fn commit_cache(plan: &CachePlan) -> Result<Outcome> {
+    if plan.kind != SelectionKind::Thumbnail {
+        bail!("not a thumbnail plan");
+    }
+    commit_selection(plan)
+}
+
+fn commit_selection(plan: &CachePlan) -> Result<Outcome> {
     let paths: Vec<_> = plan.items.iter().map(|i| i.path.clone()).collect();
-    let fresh = prepare_cache_at(&plan.home, &plan.trash, &paths)?;
+    let fresh = prepare_selection_at(&plan.home, &plan.trash, &paths, plan.kind)?;
     if fresh.stamps != plan.stamps || plan.items != plan.sealed {
-        bail!("Thumbnails changed since preview; prepare a new plan");
+        bail!("Files changed since preview; prepare a new plan");
     }
     let _trash = private_dir(&plan.trash)?;
     let files = private_dir(&plan.trash.join("files"))?;
@@ -1403,12 +1541,12 @@ pub fn commit_cache(plan: &CachePlan) -> Result<Outcome> {
         let info_name = format!("{name}.trashinfo");
         let attempt = (|| -> Result<bool> {
             let expected = plan.stamps[index];
-            if thumbnail_stamp(&item.path, &plan.home, &plan.trash)? != expected {
-                bail!("thumbnail changed since preview");
+            if selection_stamp(&item.path, &plan.home, &plan.trash, plan.kind)? != expected {
+                bail!("file changed since preview");
             }
             let (parent, _, stamp) = open_regular(&item.path)?;
             if stamp != expected {
-                bail!("thumbnail changed before move");
+                bail!("file changed before move");
             }
             journal(
                 &mut log,
@@ -1433,7 +1571,7 @@ pub fn commit_cache(plan: &CachePlan) -> Result<Outcome> {
                 let staged = file_at(&files, OsStr::new(&name))?;
                 let data_stamp = Stamp::of(&staged.metadata()?)?;
                 if !same_after_rename(data_stamp, expected) {
-                    bail!("staged thumbnail changed");
+                    bail!("staged file changed");
                 }
                 let (_, info_stamp) = checked_file(&info, &info_name)?;
                 Ok((data_stamp, info_stamp))
@@ -1585,5 +1723,179 @@ mod thumbnail_tests {
         let other = home.path().join(".cache/thumbnails/normal/unexpected.png");
         fs::write(&other, b"\x89PNG\r\n\x1a\n").unwrap();
         assert!(prepare_cache_at(home.path(), &trash, &[other]).is_err());
+    }
+}
+
+/// Permanently delete explicitly confirmed, unchanged standard user thumbnails.
+/// The move is journaled first. Only the resulting entries for this selection
+/// are eligible for the scoped purge. On failure, the session remains available
+/// for review and recovery.
+pub fn purge_cache(plan: &CachePlan) -> Result<usize> {
+    let outcome = commit_cache(plan)?;
+    let session = &outcome.session;
+    if outcome.moved.is_empty() {
+        bail!(
+            "No thumbnails moved or purged. Session {session}. {}",
+            outcome.skipped.join(" · ")
+        );
+    }
+    let (records, _) = read_session(&plan.home, &plan.trash, session)
+        .with_context(|| format!("Thumbnails moved to Trash; inspect session {session}"))?;
+    let moved: HashSet<_> = outcome.moved.iter().collect();
+    let ids: Vec<_> = records
+        .iter()
+        .filter(|(item, _, _)| moved.contains(&item.original))
+        .map(|(item, _, _)| item.id.clone())
+        .collect();
+    if ids.len() != moved.len() {
+        bail!(
+            "No permanent deletion attempted. Only {} of {} moved thumbnails could be revalidated. Inspect Trash session {session}.",
+            ids.len(),
+            moved.len()
+        );
+    }
+    let scoped = prepare_session_at(&plan.home, &plan.trash, session, &ids)
+        .with_context(|| format!("Thumbnails remain in Trash; inspect session {session}"))?;
+    let count = purge(&scoped).with_context(|| {
+        format!("Permanent cleanup may be partial; inspect Trash session {session}")
+    })?;
+    if !outcome.skipped.is_empty() || !outcome.warnings.is_empty() {
+        bail!(
+            "{count} thumbnails permanently deleted; {} skipped, {} warnings. Inspect session {session}. {}",
+            outcome.skipped.len(),
+            outcome.warnings.len(),
+            outcome
+                .skipped
+                .iter()
+                .chain(outcome.warnings.iter())
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" · ")
+        );
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod thumbnail_purge_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn purge_only_selected_thumbnail() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".cache/thumbnails/normal");
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("0123456789abcdef0123456789abcdef.png");
+        let b = dir.join("abcdef0123456789abcdef0123456789.png");
+        fs::write(&a, b"\x89PNG\r\n\x1a\nfirst").unwrap();
+        fs::write(&b, b"\x89PNG\r\n\x1a\nsecond").unwrap();
+        let trash = home.path().join(".local/share/Trash");
+        let plan = prepare_cache_at(home.path(), &trash, std::slice::from_ref(&a)).unwrap();
+        assert_eq!(purge_cache(&plan).unwrap(), 1);
+        assert!(!a.exists());
+        assert_eq!(fs::read(b).unwrap(), b"\x89PNG\r\n\x1a\nsecond");
+        for session in sessions_at(&trash).unwrap() {
+            assert!(
+                read_session(home.path(), &trash, &session)
+                    .unwrap()
+                    .0
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn stale_thumbnail_is_never_purged() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".cache/thumbnails/large");
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("0123456789abcdef0123456789abcdef.png");
+        fs::write(&a, b"\x89PNG\r\n\x1a\nfirst").unwrap();
+        let trash = home.path().join(".local/share/Trash");
+        let plan = prepare_cache_at(home.path(), &trash, std::slice::from_ref(&a)).unwrap();
+        fs::write(&a, b"updated").unwrap();
+        assert!(purge_cache(&plan).is_err());
+        assert_eq!(fs::read(a).unwrap(), b"updated");
+        assert!(!trash.exists());
+    }
+}
+
+#[cfg(test)]
+mod personal_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn personal_plan_is_recoverable_and_cannot_purge() {
+        let home = tempfile::tempdir().unwrap();
+        let downloads = home.path().join("Downloads");
+        fs::create_dir(&downloads).unwrap();
+        let selected = downloads.join("installer.deb");
+        let other = downloads.join("another.deb");
+        fs::write(&selected, b"installer").unwrap();
+        fs::write(&other, b"other").unwrap();
+        let trash = home.path().join(".local/share/Trash");
+        let plan = prepare_selection_at(
+            home.path(),
+            &trash,
+            std::slice::from_ref(&selected),
+            SelectionKind::Personal,
+        )
+        .unwrap();
+        assert!(purge_cache(&plan).is_err());
+        assert!(commit_cache(&plan).is_err());
+        assert!(selected.exists() && other.exists() && !trash.exists());
+        let outcome = commit_personal(&plan).unwrap();
+        assert_eq!(outcome.moved, vec![selected.clone()]);
+        assert!(!selected.exists() && other.exists());
+        let (records, _) = read_session(home.path(), &trash, &outcome.session).unwrap();
+        assert_eq!(records.len(), 1);
+        let id = records[0].0.id.clone();
+        let restore_plan =
+            prepare_session_at(home.path(), &trash, &outcome.session, &[id]).unwrap();
+        assert_eq!(restore(&restore_plan).unwrap(), 1);
+        assert_eq!(fs::read(selected).unwrap(), b"installer");
+    }
+
+    #[test]
+    fn rejects_injected_stale_and_sensitive_personal_files() {
+        let home = tempfile::tempdir().unwrap();
+        let docs = home.path().join("Documents");
+        fs::create_dir(&docs).unwrap();
+        let a = docs.join("report.pdf");
+        let secret = docs.join("passwords.txt");
+        fs::write(&a, b"report").unwrap();
+        fs::write(&secret, b"private").unwrap();
+        let trash = home.path().join(".local/share/Trash");
+        assert!(
+            prepare_selection_at(
+                home.path(),
+                &trash,
+                std::slice::from_ref(&secret),
+                SelectionKind::Personal
+            )
+            .is_err()
+        );
+        let mut plan = prepare_selection_at(
+            home.path(),
+            &trash,
+            std::slice::from_ref(&a),
+            SelectionKind::Personal,
+        )
+        .unwrap();
+        plan.items[0].path = secret.clone();
+        assert!(commit_personal(&plan).is_err());
+        let plan = prepare_selection_at(
+            home.path(),
+            &trash,
+            std::slice::from_ref(&a),
+            SelectionKind::Personal,
+        )
+        .unwrap();
+        fs::write(&a, b"changed").unwrap();
+        assert!(commit_personal(&plan).is_err());
+        assert!(a.exists() && secret.exists() && !trash.exists());
     }
 }

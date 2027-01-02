@@ -78,4 +78,5 @@ pub mod performance;
 pub mod photos;
 pub mod preferences;
 pub mod transaction;
+pub mod updates;
 pub mod usage;

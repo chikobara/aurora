@@ -195,7 +195,7 @@ fn review_roots(roots: Vec<(PathBuf, Kind, &'static str)>) -> CacheReport {
             }
             Err(_) => {
                 report.warnings.push(format!(
-                    "Skipped inaccessible or linked cache: {}",
+                    "Skipped inaccessible or linked location: {}",
                     path.display()
                 ));
                 continue;
@@ -234,7 +234,7 @@ fn review_roots(roots: Vec<(PathBuf, Kind, &'static str)>) -> CacheReport {
     }
     if walk.errors > 0 {
         report.warnings.push(format!(
-            "Skipped {} unreadable or changed cache entries",
+            "Skipped {} unreadable or changed entries",
             walk.errors
         ));
     }
@@ -304,6 +304,76 @@ pub fn review() -> Result<CacheReport> {
         ),
     ]);
     Ok(review_roots(roots))
+}
+
+/// Review-only data. These locations can contain irreplaceable files and
+/// are deliberately excluded from both the cache total and cleanup plans.
+pub fn resources() -> Result<CacheReport> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .context("No absolute home directory")?;
+    let xdg = |var: &str, default: &str| {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(default))
+    };
+    let cache = xdg("XDG_CACHE_HOME", ".cache");
+    let data = xdg("XDG_DATA_HOME", ".local/share");
+    let state = xdg("XDG_STATE_HOME", ".local/state");
+    let roots = [
+        (
+            home.join("Downloads"),
+            "Downloads and installers. Review individual files in Files.",
+        ),
+        (
+            home.join("Backups"),
+            "Backups. Verify a separate recovery copy before any change.",
+        ),
+        (
+            home.join(".ollama/models"),
+            "Local models. Manage these through Ollama.",
+        ),
+        (
+            cache.join("huggingface/hub"),
+            "Downloaded model versions and datasets. They may be in active use.",
+        ),
+        (
+            cache.join("torch"),
+            "Torch models and compiled extensions. Review with the owning project.",
+        ),
+        (
+            home.join(".cargo/registry"),
+            "Cargo registry sources, indexes and downloads.",
+        ),
+        (
+            home.join(".rustup/toolchains"),
+            "Rust toolchain versions. Managed by rustup.",
+        ),
+        (
+            home.join(".npm/_cacache"),
+            "npm content. Manage with the package manager.",
+        ),
+        (
+            state.join("logs"),
+            "Local application logs. These may contain troubleshooting evidence.",
+        ),
+        (
+            data.join("Trash/files"),
+            "All user Trash files. Only Aurora-managed entries can be changed here.",
+        ),
+        (
+            PathBuf::from("/var/log"),
+            "System logs. Unreadable records are excluded.",
+        ),
+    ];
+    Ok(review_roots(
+        roots
+            .into_iter()
+            .map(|(p, r)| (p, Kind::Cache, r))
+            .collect(),
+    ))
 }
 
 #[cfg(test)]

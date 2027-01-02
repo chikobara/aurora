@@ -8,12 +8,16 @@ use std::{path::PathBuf, process::Command};
 pub struct Scan {
     pub packages: Report,
     pub cache: CacheReport,
+    pub resources: CacheReport,
+    pub updates: aurora::updates::UpdateReport,
     pub leftovers: Vec<Leftover>,
     pub warnings: Vec<String>,
 }
 
 fn demo_scan() -> Scan {
     let mut packages = aurora::packages::demo();
+    // Every tab already displays the demo indicator.
+    packages.warnings.clear();
     for (name, version, mib) in [
         ("liboldcodec", "2.1", 32),
         ("python-legacy-parser", "1.8", 14),
@@ -84,6 +88,23 @@ fn demo_scan() -> Scan {
         cache,
         leftovers,
         warnings: vec![],
+        updates: aurora::updates::UpdateReport {
+            entries: vec![aurora::updates::Update {
+                name: "git".into(),
+                source: "demo".into(),
+                current: "2.47.1".into(),
+                available: "2.48.0".into(),
+            }],
+            warnings: vec![],
+        },
+        resources: CacheReport {
+            entries: vec![CacheEntry {
+                path: PathBuf::from("/home/demo/Downloads"),
+                bytes: 970 * 1024 * 1024,
+                reason: "Downloads and installers. Review individual files in Files.".into(),
+            }],
+            warnings: vec![],
+        },
     }
 }
 
@@ -92,20 +113,22 @@ pub fn scan(demo: bool) -> Result<Scan, String> {
         return Ok(demo_scan());
     }
     let mut warnings = Vec::new();
+    let update_task = std::thread::spawn(aurora::updates::review);
+    let resource_task = std::thread::spawn(aurora::cache::resources);
     let packages = match aurora::client::scan().or_else(|_| aurora::state::live_scan()) {
         Ok(report) => report,
-        Err(e) => {
-            warnings.push(format!("Package scan unavailable: {e}"));
-            Report::default()
-        }
+        Err(e) => Report {
+            warnings: vec![format!("Package scan unavailable: {e}")],
+            ..Default::default()
+        },
     };
     warnings.extend(packages.warnings.iter().cloned());
     let cache = match aurora::cache::review() {
         Ok(report) => report,
-        Err(e) => {
-            warnings.push(format!("Cache review unavailable: {e}"));
-            CacheReport::default()
-        }
+        Err(e) => CacheReport {
+            warnings: vec![format!("Cache review unavailable: {e}")],
+            ..Default::default()
+        },
     };
     warnings.extend(cache.warnings.iter().cloned());
     let home = std::env::var_os("HOME")
@@ -130,7 +153,19 @@ pub fn scan(demo: bool) -> Result<Scan, String> {
             vec![]
         }
     };
+    let updates = update_task.join().map_err(|_| "Update review stopped")?;
+    let resources = resource_task
+        .join()
+        .map_err(|_| "Storage review stopped")?
+        .unwrap_or_else(|e| CacheReport {
+            entries: vec![],
+            warnings: vec![e.to_string()],
+        });
+    warnings.extend(updates.warnings.iter().cloned());
+    warnings.extend(resources.warnings.iter().cloned());
     Ok(Scan {
+        resources,
+        updates,
         packages,
         cache,
         leftovers,

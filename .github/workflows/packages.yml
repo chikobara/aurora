@@ -136,6 +136,27 @@ jobs:
               "$helper" tree "$version" 2>&1 | tee /tmp/aurora-txn.log
               grep -F 'Checking Aurora selection' /tmp/aurora-txn.log
               if pacman -Q tree; then exit 1; fi
+              # Exercise a genuine post-transaction failure after a successful
+              # removal in this disposable container. Never retry a failed hook.
+              pacman -S --noconfirm tree
+              install -d /etc/pacman.d/hooks
+              cat > /etc/pacman.d/hooks/99-aurora-fixture.hook <<'HOOK'
+          [Trigger]
+          Operation = Remove
+          Type = Package
+          Target = tree
+          [Action]
+          Description = Aurora fixture post-transaction failure
+          When = PostTransaction
+          Exec = /usr/bin/false
+          HOOK
+              if "$helper" tree "$version" > /tmp/aurora-partial.log 2>&1; then
+                cat /tmp/aurora-partial.log
+                exit 1
+              fi
+              grep -F 'Aurora fixture post-transaction failure' /tmp/aurora-partial.log
+              grep -F 'Package changes may have already occurred' /tmp/aurora-partial.log
+              if pacman -Q tree; then exit 1; fi
               [[ $(pacman -Q aurora-maintenance-core) == *-2 ]]
               [[ $(pacman -Q aurora-maintenance-gui) == *-2 ]]
               ;;

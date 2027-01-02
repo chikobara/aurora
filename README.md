@@ -6,7 +6,7 @@ Aurora is a local Linux maintenance app built with Rust and [rust-glass](https:/
 
 [Watch the 13-second walkthrough](docs/glass-checkup.mp4) · [Desktop guide](glass/README.md) · [Native packages](packaging/README.md)
 
-**Early development build.** Scans never uninstall software or move files. Arch package removal requires an installed helper, confirmation and administrator authorization. File cleanup moves specific files to Trash. Permanent deletion requires a separate review of selected Aurora-managed entries.
+**Early development build.** Scans never uninstall software or move files. Arch package removal requires an installed helper, confirmation and administrator authorization. Personal files move to Trash. Permanent deletion requires a separate review of selected Aurora-managed entries or explicit confirmation for verified thumbnail files.
 
 ## Build and run
 
@@ -42,6 +42,8 @@ The examples below use the binaries built in `target/debug`.
 ./target/debug/aurora storage "$HOME/Downloads"
 ./target/debug/aurora photos "$HOME/Pictures"
 ./target/debug/aurora cache
+./target/debug/aurora updates
+./target/debug/aurora resources
 ./target/debug/aurora leftovers
 ./target/debug/aurora activity
 ./target/debug/aurora metrics
@@ -54,7 +56,9 @@ The examples below use the binaries built in `target/debug`.
 - **Caches.** Review known user caches separately from downloaded system package archives. Scans are read-only and report traversal limits. Rebuilding caches may use bandwidth or cost startup time.
 - **Leftovers.** Aurora compares curated application data locations against the installed inventory. Manual installations, alternate profiles and personal data can remain in these locations. Review each item yourself.
 - **Command lookup.** PATH entries are checked in order without executing candidate binaries. Shell aliases and functions can override this order.
-- **Activity.** The local view reports current processes, network totals, battery information when available, and desktop startup entries.
+- **Updates.** Use the Updates filter to compare installed versions against local Pacman, APT and DNF indexes. Cached information may be stale. Refreshes and upgrades remain with your package manager.
+- **Storage locations.** The App data view separates possible leftovers from common locations for models, downloads, logs, backups, Trash and developer tools. Counts include files you may need. Overlapping views should never be added up as potential savings.
+- **Activity.** CPU readings, memory pressure hints, network counters, battery, startup entries and user services appear when available. Two observations of I/O wait do not establish that a process is frozen.
 
 ## Review package changes on Arch
 
@@ -70,7 +74,9 @@ The Arch transaction helper is experimental. Version checks and the pre-transact
 
 ## Smart cleanup and Trash
 
-Select the user thumbnail cache under **Caches** to review individual PNG files. Only standard thumbnail paths below the home directory are eligible. Other caches and app settings are review-only. For the CLI, list candidates with `aurora thumbnails "$HOME/.cache/thumbnails"`. Add one or more listed paths for a preview. Adding `--apply` requires typing `TRASH` in an interactive terminal.
+Select the user thumbnail cache under **Caches** to review individual PNG files. Only standard thumbnail paths below the home directory are eligible. Other caches and app settings are review-only. For the CLI, list candidates with `aurora thumbnails "$HOME/.cache/thumbnails"`. Add one or more listed paths for a preview. Adding `--apply` requires typing `TRASH` in an interactive terminal. For permanent cleanup of verified thumbnails, `--apply --permanent` requires typing `DELETE`. Aurora journals the move first and revalidates only the entries created by that selection. Inspect the reported session if interrupted.
+
+The Files view lists large files and files unchanged for at least 365 days. Age alone never proves disuse. Preview ordinary supported files with `aurora personal "$HOME/Downloads/example.zip"`. An interactive `--apply` moves selected files to managed Trash. This accepts only supported file types in Downloads, Documents or Backups under the home directory. Hidden paths, credentials, linked files and unsafe permissions are excluded.
 
 Under **Files**, select verified duplicate copies to move or open **Trash** to restore selected entries. The permanent deletion prompt requires typing `PURGE` in the desktop app or `DELETE` in the CLI.
 

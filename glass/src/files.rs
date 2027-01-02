@@ -12,6 +12,7 @@ enum ResultData {
     Sessions(Vec<String>),
     Entries(Vec<cleanup::Trashed>),
     MovePlan(cleanup::Plan),
+    PersonalPlan(cleanup::CachePlan),
     TrashPlan(cleanup::SessionPlan, bool),
     Done(String),
 }
@@ -28,6 +29,9 @@ pub(super) struct Files {
     selected: BTreeSet<PathBuf>,
     ids: BTreeSet<String>,
     move_plan: Option<cleanup::Plan>,
+    personal_plan: Option<cleanup::CachePlan>,
+    personal_selected: BTreeSet<PathBuf>,
+    demo_personal: bool,
     trash_plan: Option<(cleanup::SessionPlan, bool)>,
     demo_plan: Option<bool>,
     demo_move: bool,
@@ -78,6 +82,10 @@ fn fixture_storage() -> storage::StorageReport {
                 bytes: 9_000_000,
             },
         ],
+        old_files: vec![storage::FileSize {
+            path: root.join("Documents/report.pdf"),
+            bytes: 2_000_000,
+        }],
         large_files: vec![
             storage::FileSize {
                 path: root.join("Pictures/video.mp4"),
@@ -152,6 +160,7 @@ impl Files {
             Ok(ResultData::Storage(r)) => {
                 self.storage = Some(r);
                 self.selected.clear();
+                self.personal_selected.clear();
                 self.folder = None;
             }
             Ok(ResultData::Photos(r)) => {
@@ -175,12 +184,16 @@ impl Files {
                 self.ids.clear();
             }
             Ok(ResultData::MovePlan(p)) => self.move_plan = Some(p),
+            Ok(ResultData::PersonalPlan(p)) => self.personal_plan = Some(p),
             Ok(ResultData::TrashPlan(p, purge)) => self.trash_plan = Some((p, purge)),
             Ok(ResultData::Done(s)) => {
                 self.message = Some(s);
                 self.selected.clear();
                 self.ids.clear();
                 self.move_plan = None;
+                self.personal_plan = None;
+                self.personal_selected.clear();
+                self.demo_personal = false;
                 self.trash_plan = None;
                 self.demo_plan = None;
                 self.demo_move = false;
@@ -197,6 +210,8 @@ impl Files {
             return;
         }
         self.move_plan = None;
+        self.personal_plan = None;
+        self.demo_personal = false;
         self.trash_plan = None;
         self.demo_plan = None;
         self.demo_move = false;
@@ -275,6 +290,21 @@ impl Files {
                 .map_err(|e| format!("{e:#}"))
         });
     }
+    fn plan_personal(&mut self, demo: bool) {
+        if self.personal_selected.is_empty() {
+            return;
+        }
+        if demo {
+            self.demo_personal = true;
+            return;
+        }
+        let paths = self.personal_selected.iter().cloned().collect::<Vec<_>>();
+        self.launch(move || {
+            cleanup::prepare_personal(&paths)
+                .map(ResultData::PersonalPlan)
+                .map_err(|e| format!("{e:#}"))
+        });
+    }
     fn plan_trash(&mut self, demo: bool, purge: bool) {
         if self.ids.is_empty() {
             return;
@@ -295,6 +325,8 @@ impl Files {
     }
     fn cancel(&mut self) {
         self.move_plan = None;
+        self.personal_plan = None;
+        self.demo_personal = false;
         self.trash_plan = None;
         self.demo_plan = None;
         self.demo_move = false;
@@ -305,6 +337,7 @@ impl Files {
             // Demo confirmations only modify fixture state. No filesystem API is called.
             self.cancel();
             self.selected.clear();
+            self.personal_selected.clear();
             self.ids.clear();
             self.message = Some("Demo action completed. No files were changed.".into());
             if self.page == 3 {
@@ -312,7 +345,13 @@ impl Files {
             }
             return;
         }
-        if let Some(plan) = self.move_plan.take() {
+        if let Some(plan) = self.personal_plan.take() {
+            self.launch(move || cleanup::commit_personal(&plan).map(|o| ResultData::Done(format!(
+                "Moved {} personal files to Trash · session {}. {} skipped, {} warnings. {}",
+                o.moved.len(), o.session, o.skipped.len(), o.warnings.len(),
+                o.skipped.iter().chain(o.warnings.iter()).take(3).cloned().collect::<Vec<_>>().join(" · ")
+            ))).map_err(|e| format!("{e:#}")));
+        } else if let Some(plan) = self.move_plan.take() {
             self.launch(move || {
                 cleanup::commit(&plan)
                     .map(|o| {
@@ -361,7 +400,9 @@ impl Files {
             self.entries = fixture_entries();
         }
         let busy = self.pending.is_some();
-        let planning = self.move_plan.is_some()
+        let planning = self.personal_plan.is_some()
+            || self.demo_personal
+            || self.move_plan.is_some()
             || self.trash_plan.is_some()
             || self.demo_plan.is_some()
             || self.demo_move;
@@ -386,6 +427,27 @@ impl Files {
         region(ctx, "files-head", area, |ui| {
             label(ui, area.min, "Files", 35., Weight::Bold, WHITE, 180.);
             if page != 3 {
+                if !demo {
+                    ui.in_rect(
+                        "quick-folders",
+                        rect(area.min.x + 104., area.min.y + 3., 280., 44.),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                for name in ["Downloads", "Backups"] {
+                                    if ui.button(name).clicked()
+                                        && !planning
+                                        && !busy
+                                        && let Some(home) = std::env::var_os("HOME")
+                                    {
+                                        self.root =
+                                            PathBuf::from(home).join(name).display().to_string();
+                                        scan = true;
+                                    }
+                                }
+                            });
+                        },
+                    );
+                }
                 ui.in_rect(
                     "root",
                     rect(area.min.x, area.min.y + 54., area.width() - 112., 44.),
@@ -467,7 +529,7 @@ impl Files {
                 .show(ui, |ui| {
                     ui.spacing = 9.;
                     match self.page {
-                        0 => self.storage_view(ui),
+                        0 => self.storage_view(ui, demo),
                         1 => self.copies_view(ui, demo),
                         2 => self.photos_view(ui, demo),
                         _ => self.trash_view(ui, demo),
@@ -475,7 +537,7 @@ impl Files {
                 });
         });
     }
-    fn storage_view(&mut self, ui: &mut Ui) {
+    fn storage_view(&mut self, ui: &mut Ui, demo: bool) {
         let Some(report) = &self.storage else {
             hint(
                 ui,
@@ -576,11 +638,55 @@ impl Files {
         for f in &report.large_files {
             hint(ui, &format!("{} · {}", human(f.bytes), f.path.display()));
         }
+        if !report.old_files.is_empty() {
+            title(ui, "Unchanged for a year or longer");
+            hint(
+                ui,
+                "An older modification date does not tell you when a file was last used.",
+            );
+            for f in &report.old_files {
+                hint(ui, &format!("{} · {}", human(f.bytes), f.path.display()));
+            }
+        }
+        title(ui, "Personal files");
+        hint(
+            ui,
+            "Select ordinary files you recognize for a recoverable Trash move. Hidden, sensitive, linked and unsupported files are protected. The plan checks each selection.",
+        );
+        let mut candidates = BTreeSet::new();
+        for f in report.old_files.iter().chain(report.large_files.iter()) {
+            if !candidates.insert(f.path.clone()) {
+                continue;
+            }
+            let selected = self.personal_selected.contains(&f.path);
+            if choice_row(
+                ui,
+                ("personal", &f.path),
+                &f.path,
+                selected,
+                &human(f.bytes),
+            ) {
+                if selected {
+                    self.personal_selected.remove(&f.path);
+                } else if self.personal_selected.len() < 1000 {
+                    self.personal_selected.insert(f.path.clone());
+                }
+            }
+        }
+        let review_personal = ui
+            .add(Button::new(&format!(
+                "Review personal files ({})",
+                self.personal_selected.len()
+            )))
+            .clicked();
         if report.issue_count > 0 {
             title(ui, "Scan issues");
             for issue in report.issues.iter().take(20) {
                 hint(ui, issue);
             }
+        }
+        if review_personal {
+            self.plan_personal(demo);
         }
         if let Some(p) = next {
             self.folder = Some(p);
@@ -845,7 +951,8 @@ impl Files {
             .map(|(_, p)| *p)
             .or(self.demo_plan)
             .unwrap_or(false);
-        let moving = self.move_plan.is_some() || self.demo_move;
+        let personal = self.personal_plan.is_some() || self.demo_personal;
+        let moving = personal || self.move_plan.is_some() || self.demo_move;
         title(
             ui,
             if moving {
@@ -858,7 +965,9 @@ impl Files {
         );
         hint(
             ui,
-            if moving {
+            if personal {
+                "Only the listed personal files will move. They can be restored from the managed Trash session."
+            } else if moving {
                 "Only the listed copies will move. Trash retains their space until emptied."
             } else if purge {
                 "These selected Aurora Trash entries will be permanently deleted. This cannot be undone."
@@ -870,7 +979,26 @@ impl Files {
             hint(ui, "Demo mode · No files will be changed.");
         }
         let mut lines = vec![];
-        if let Some(p) = &self.move_plan {
+        if let Some(p) = &self.personal_plan {
+            for item in &p.items {
+                lines.push(format!(
+                    "Move {} · {}",
+                    item.path.display(),
+                    human(item.bytes)
+                ));
+            }
+        } else if self.demo_personal {
+            if let Some(r) = &self.storage {
+                for f in r
+                    .old_files
+                    .iter()
+                    .chain(r.large_files.iter())
+                    .filter(|f| self.personal_selected.contains(&f.path))
+                {
+                    lines.push(format!("Move {} · {}", f.path.display(), human(f.bytes)));
+                }
+            }
+        } else if let Some(p) = &self.move_plan {
             for item in &p.items {
                 lines.push(format!(
                     "Move {} · {}\nKeep {}",
@@ -948,7 +1076,7 @@ impl Files {
             });
         });
         if apply {
-            if demo && moving {
+            if demo && moving && !personal {
                 // A fixture cannot retain zero copies.
                 let valid = self.storage.as_ref().is_some_and(|r| {
                     r.duplicates

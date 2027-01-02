@@ -16,6 +16,8 @@ pub(super) struct CacheActions {
     selected: BTreeSet<PathBuf>,
     plan: Option<cleanup::CachePlan>,
     demo_plan: bool,
+    permanent: bool,
+    confirmation: String,
     pending: Option<Receiver<Result<Job, String>>>,
     message: Option<String>,
     page: usize,
@@ -111,14 +113,41 @@ impl CacheActions {
         if self.plan.is_some() || self.demo_plan {
             ui.separator();
             ui.styled_text(
-                "Review Trash move",
+                "Review selected thumbnails",
                 TextStyle::new(18.).weight(Weight::Semibold),
                 MINT,
             );
-            note(
-                ui,
-                "Only the listed files will move. Trash retains their space until emptied.",
-            );
+            let bytes = self
+                .files
+                .iter()
+                .flatten()
+                .filter(|f| self.selected.contains(&f.path))
+                .map(|f| f.bytes)
+                .sum::<u64>();
+            ui.checkbox(&mut self.permanent, "Delete permanently");
+            if self.permanent {
+                note(
+                    ui,
+                    &format!(
+                        "Up to {} may be freed. This cannot be undone. Type DELETE to confirm.",
+                        human(bytes)
+                    ),
+                );
+                ui.add(
+                    TextEdit::new(&mut self.confirmation)
+                        .hint("DELETE")
+                        .width(134.),
+                );
+            } else {
+                self.confirmation.clear();
+                note(
+                    ui,
+                    &format!(
+                        "Move {} to Trash. No space is freed immediately.",
+                        human(bytes)
+                    ),
+                );
+            }
             if demo {
                 note(ui, "Demo mode · No files will be changed.");
             }
@@ -140,7 +169,16 @@ impl CacheActions {
             if ui.add(Button::new("Cancel")).clicked() {
                 self.plan = None;
                 self.demo_plan = false;
-            } else if ui.add(Button::new("Move to Trash")).clicked() {
+            } else if ui
+                .add_enabled(!self.permanent || self.confirmation == "DELETE", |ui| {
+                    ui.add(Button::new(if self.permanent {
+                        "Delete verified thumbnails"
+                    } else {
+                        "Move to Trash"
+                    }))
+                })
+                .clicked()
+            {
                 if demo {
                     self.demo_plan = false;
                     self.files = None;
@@ -149,6 +187,14 @@ impl CacheActions {
                     return true;
                 }
                 if let Some(plan) = self.plan.take() {
+                    if self.permanent {
+                        self.launch(move || {
+                            cleanup::purge_cache(&plan)
+                                .map(|n| Job::Complete(format!("Deleted {n} verified thumbnails.")))
+                                .map_err(|e| format!("{e:#}"))
+                        });
+                        return changed;
+                    }
                     self.launch(move || cleanup::commit_cache(&plan).map(|o| Job::Complete(format!(
                         "Moved {} thumbnails to Trash · session {}. {} skipped, {} warnings. {}",
                         o.moved.len(), o.session, o.skipped.len(), o.warnings.len(),
@@ -230,6 +276,8 @@ impl CacheActions {
             self.page += 1;
         }
         if !self.selected.is_empty() && ui.add(Button::new("Prepare review")).clicked() {
+            self.permanent = false;
+            self.confirmation.clear();
             if demo {
                 self.demo_plan = true;
             } else {

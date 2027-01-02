@@ -240,3 +240,23 @@ fn thumbnails_require_interactive_confirmation_and_a_known_path() {
     sandbox.fail(&["thumbnails", root, "../other.png", "--apply"]);
     assert!(p.exists() && !sandbox.data.join("Trash").exists());
 }
+
+#[test]
+fn cli_personal_data_and_permanent_thumbnails_never_apply_from_a_pipe() {
+    let sandbox = Sandbox::new();
+    let docs = sandbox.duplicates();
+    let file = docs.join("original.txt");
+    let path = file.to_str().unwrap();
+    let plan = sandbox.json(&["personal", path, "--json"]);
+    assert_eq!(plan["items"][0]["path"], path);
+    sandbox.fail(&["personal", path, "--apply"]);
+    sandbox.fail(&["personal", path, "--apply", "--permanent"]);
+    let folder = sandbox.home.join(".cache/thumbnails");
+    let root = folder.to_str().unwrap();
+    let name = "normal/0123456789abcdef0123456789abcdef.png";
+    fs::create_dir_all(folder.join("normal")).unwrap();
+    fs::write(folder.join(name), b"\x89PNG\r\n\x1a\nexample").unwrap();
+    sandbox.fail(&["thumbnails", root, name, "--permanent"]);
+    sandbox.fail(&["thumbnails", root, name, "--apply", "--permanent"]);
+    assert!(folder.join(name).exists() && file.exists() && !sandbox.data.join("Trash").exists());
+}

@@ -328,7 +328,7 @@ pub fn authorized_pacman(args: &[String]) -> Result<()> {
             args.join(" ")
         ),
     )?;
-    let status = Command::new("/usr/bin/pacman")
+    let mut child = Command::new("/usr/bin/pacman")
         .env_clear()
         .env("PATH", "/usr/bin")
         .env("LC_ALL", "C")
@@ -338,13 +338,52 @@ pub fn authorized_pacman(args: &[String]) -> Result<()> {
         .arg("--")
         .args(names)
         .stdin(Stdio::null())
-        .status()?;
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // A failed post-transaction hook can leave Pacman with a successful exit
+    // status and a changed database. Never report that as a clean removal.
+    let diagnostics = check_diagnostics(
+        child.stderr.take().context("Missing Pacman diagnostics")?,
+        std::io::stderr(),
+    );
+    let status = child.wait()?;
     ensure!(
-        status.success(),
-        "Pacman reported a failure. Check package state before retrying"
+        status.success() && !diagnostics?,
+        "Pacman reported an error. Package changes may have already occurred. Refresh the inventory before retrying"
     );
     Ok(())
 }
+fn check_diagnostics(
+    mut input: impl std::io::Read,
+    mut output: impl std::io::Write,
+) -> std::io::Result<bool> {
+    // Bound buffering even when a hook emits a large line. Drain stderr even
+    // when the original UI has stopped listening to this transaction.
+    let mut buffer = [0u8; 8192];
+    let mut prefix = 0;
+    let mut failed = false;
+    const ERROR: &[u8] = b"error:";
+    loop {
+        let n = match input.read(&mut buffer) {
+            Ok(0) => return Ok(failed),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let _ = output.write_all(&buffer[..n]);
+        for &byte in &buffer[..n] {
+            if byte == b'\n' || byte == b'\r' {
+                prefix = 0;
+            } else if ERROR.get(prefix) == Some(&byte) {
+                prefix += 1;
+                failed |= prefix == ERROR.len();
+            } else {
+                prefix = ERROR.len();
+            }
+        }
+    }
+}
+
 fn verify_locked(expected: &Versions, input: &str, installed: &str) -> Result<()> {
     let names = input.lines().collect::<BTreeSet<_>>();
     ensure!(
@@ -407,6 +446,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn post_transaction_error_is_distinct_from_a_warning() {
+        let mut bytes = vec![b'x'; 8189];
+        bytes.extend_from_slice(b"\nerror: command failed to execute correctly\n");
+        let mut copy = Vec::new();
+        assert!(check_diagnostics(&bytes[..], &mut copy).unwrap());
+        assert_eq!(copy, bytes);
+        assert!(
+            !check_diagnostics(&b"warning: optional dependency\n"[..], std::io::sink()).unwrap()
+        );
+    }
     #[test]
     fn authorization_precedence_and_terminal_only_fallback() {
         assert_eq!(authorizer(true, true).unwrap(), Authorizer::Pkexec);
