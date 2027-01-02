@@ -3,10 +3,12 @@ mod activity;
 mod cache_actions;
 mod data;
 mod files;
+mod indicator;
 mod motion;
 mod policy;
 mod review;
 mod sky;
+mod tray;
 use aurora::human;
 use rust_glass::{accessibility::Role, prelude::*};
 use std::f32::consts::{PI, TAU};
@@ -23,12 +25,14 @@ const TABS: [(Icon, &str); 7] = [
     (Icon::Window, "App data"),
     (Icon::Folder, "Files"),
     (Icon::Flash, "Activity"),
-    (Icon::Gear, "Rules"),
+    (Icon::Gear, "Settings"),
 ];
 const COLORS: [Color; 3] = [Color::hex(0x92c9ff), MINT, Color::hex(0xd4b2ff)];
 
 struct Aurora {
     demo: bool,
+    tray_window: bool,
+    commands: Option<Receiver<tray::Action>>,
     sky: ImageId,
     tab: usize,
     query: String,
@@ -54,8 +58,15 @@ struct Aurora {
 }
 impl Aurora {
     fn new(demo: bool) -> Self {
+        let prefs = if demo {
+            Default::default()
+        } else {
+            aurora::preferences::settings().unwrap_or_default()
+        };
         Self {
             demo,
+            tray_window: false,
+            commands: None,
             sky: ImageId(0),
             tab: 0,
             query: String::new(),
@@ -72,8 +83,8 @@ impl Aurora {
             began: 0.,
             entered: -1.,
             detail: None,
-            reduced: false,
-            solid: false,
+            reduced: !prefs.motion,
+            solid: !prefs.glass,
             policy: Default::default(),
             files: Default::default(),
             activity: Default::default(),
@@ -275,6 +286,9 @@ fn scanner(ui: &mut Ui, c: Vec2, r: f32, busy: bool, done: bool, reduced: bool) 
 
 impl App for Aurora {
     fn setup(&mut self, ctx: &mut Context) {
+        if self.tray_window {
+            self.commands = ctx.waker().map(tray::listen);
+        }
         ctx.theme.dark = true;
         ctx.theme.accent = Color::hex(0x82ffed);
         self.sky = sky::bake(ctx);
@@ -284,6 +298,26 @@ impl App for Aurora {
         self.sky = sky::bake(ctx);
     }
     fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+        use tray::Action;
+        while let Some(action) = self.commands.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            if action == Action::Quit {
+                ctx.host_commands
+                    .push(rust_glass::context::HostCommand::Close);
+                return;
+            }
+            ctx.show_window();
+            match action {
+                Action::Open => (),
+                Action::Scan => {
+                    self.navigate(0, ctx.time);
+                    self.start(ctx.time);
+                }
+                Action::Packages => self.navigate(1, ctx.time),
+                Action::Files => self.navigate(4, ctx.time),
+                Action::Activity => self.navigate(5, ctx.time),
+                Action::Quit => unreachable!(),
+            }
+        }
         self.poll(ctx);
         if self.actions.poll(ctx) {
             self.start(ctx.time);
@@ -326,27 +360,6 @@ impl App for Aurora {
         }
         region(ctx, "aurora", screen, |ui| {
             logo(ui, vec2(x, 43.));
-            for (i, title) in [
-                if self.solid { "Solid" } else { "Glass" },
-                if self.reduced { "Still" } else { "Motion" },
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                ui.in_rect(
-                    ("appearance", i),
-                    rect(w - x - 153. + 78. * i as f32, 35., 76., 46.),
-                    |ui| {
-                        if ui.add(Button::new(title).clear().width(76.)).clicked() {
-                            if i == 0 {
-                                self.solid = !self.solid;
-                            } else {
-                                self.reduced = !self.reduced;
-                            }
-                        }
-                    },
-                );
-            }
             if self.demo {
                 label(ui, vec2(x + 44., 73.), "DEMO", 10., Weight::Bold, MINT, 78.);
             }
@@ -367,7 +380,12 @@ impl App for Aurora {
             1..=3 => self.review(ctx, area),
             4 => self.files.show(ctx, area, self.demo),
             5 => self.activity.show(ctx, area, self.demo),
-            6 if self.policy.show(ctx, area, self.demo) => self.start(ctx.time),
+            6 if self
+                .policy
+                .show(ctx, area, self.demo, &mut self.solid, &mut self.reduced) =>
+            {
+                self.start(ctx.time)
+            }
             _ => {}
         }
     }
@@ -464,28 +482,24 @@ impl Aurora {
                 }
             },
         );
-        if scanned && !busy && suggested > 0 {
+        let orphans = self.scan.as_ref().map_or(0, |s| {
+            s.packages.packages.iter().filter(|p| p.orphan).count()
+        });
+        if scanned && !busy && (suggested > 0 || orphans > 0) {
+            let action = match suggested {
+                0 if orphans == 1 => "View 1 orphan".to_owned(),
+                0 => format!("View {orphans} orphans"),
+                1 => "Review 1 suggestion".to_owned(),
+                n => format!("Review {n} suggestions"),
+            };
             ui.in_rect(
                 "suggestions",
                 Rect::from_min_size(at + vec2(180., 157.), vec2(220., 62.)),
                 |ui| {
-                    if ui
-                        .add(
-                            Button::new(&format!(
-                                "Review {suggested} {}",
-                                if suggested == 1 {
-                                    "suggestion"
-                                } else {
-                                    "suggestions"
-                                }
-                            ))
-                            .large()
-                            .width(205.),
-                        )
-                        .clicked()
-                    {
+                    if ui.add(Button::new(&action).large().width(205.)).clicked() {
                         self.navigate(1, ui.ctx.time);
-                        self.suggested = true;
+                        self.suggested = suggested > 0;
+                        self.orphans = suggested == 0;
                     }
                 },
             );
@@ -501,7 +515,7 @@ impl Aurora {
                     0 => format!(
                         "{} installed · {} orphans · {} updates",
                         s.packages.packages.len(),
-                        s.packages.packages.iter().filter(|p| p.orphan).count(),
+                        orphans,
                         s.updates.entries.len()
                     ),
                     1 => format!(
@@ -614,8 +628,26 @@ impl Aurora {
 }
 fn main() -> Result<(), String> {
     let demo = std::env::args().any(|a| a == "--demo");
+    let flag = |name| std::env::args().any(|a| a == name);
+    let managed = flag("--tray-window");
+    let scan = flag("--scan");
+    if !demo && !managed && !flag("--no-tray") {
+        let initial = if scan {
+            Some(tray::Action::Scan)
+        } else if flag("--tray") {
+            None
+        } else {
+            Some(tray::Action::Open)
+        };
+        match tray::run(initial) {
+            Ok(true) => return Ok(()),
+            Ok(false) => eprintln!("No system tray available. Opening a standalone window."),
+            Err(e) => eprintln!("Tray unavailable: {e}. Opening a standalone window."),
+        }
+    }
     let mut app = Aurora::new(demo);
-    if std::env::args().any(|a| a == "--scan") {
+    app.tray_window = managed;
+    if scan {
         app.start(0.);
     }
     run(

@@ -22,9 +22,17 @@ Use `./target/debug/aurora-glass --scan` to open the desktop and start a local i
 
 ## Desktop navigation
 
-Press Ctrl+1 through Ctrl+7 for Overview, Packages, Caches, App data, Files, Activity and Rules. Press Ctrl+Enter on Overview to scan. Ctrl+R refreshes the inventory in the first four views. Use the top-right controls to reduce motion or switch to solid surfaces.
+Press Ctrl+1 through Ctrl+7 for Overview, Packages, Caches, App data, Files, Activity and Settings. Press Ctrl+Enter on Overview to scan. Ctrl+R refreshes the inventory in the first four views. Open **Settings → Appearance** to change Glass or Motion. Aurora saves each choice immediately. Demo changes last for one session.
 
-Choose **Review suggestions** after a scan to see orphans and packages past their review periods. **Suggested** respects Protect, Ignore and Snooze. **Orphans** shows dependency status independently. A missing observation never qualifies an app for an inactivity suggestion.
+**Orphans** lists the package manager’s dependency findings, including protected packages. An orphan may be a tool you use directly. When there are no inactivity suggestions, **View orphans** opens this list without selecting any packages for removal.
+
+**Suggested** requires a previous observation older than or equal to the review period, samples on at least half the calendar days in that period and a sample within the last seven days. A recent imported command can suppress a suggestion. It never counts as proof of execution. Protect, Ignore and Snooze override suggestions. With no usage evidence, the suggested list stays empty.
+
+## System tray
+
+On Linux desktops with a StatusNotifier host, Aurora opens with a tray icon. Closing the window releases its graphics resources and leaves the tray running. Click the icon to open Aurora or use the menu to scan, open Packages, Files or Activity, or quit. A second launch reuses the running tray. No cleanup actions are exposed in the menu.
+
+Use `aurora-glass --tray` to start with just the icon, or `aurora-glass --no-tray` for a standalone window. Without a tray host Aurora opens a standalone window. Demo mode skips the tray. Starting the tray does not enable autostart, usage tracking or scheduled scans.
 
 ![Package review with synthetic evidence](docs/glass-packages.png)
 
@@ -51,9 +59,9 @@ The examples below use the binaries built in `target/debug`.
 
 - **Packages.** Aurora checks Pacman, dpkg, RPM/DNF, Flatpak and Snap, plus common AppImage locations. Orphan evidence comes from Pacman, APT simulations and cached DNF queries where available. A package can be an orphan and still be used. Installed size is an estimate and may differ from reclaimable space.
 - **Evidence.** The GUI and CLI share inventory and review rules. Select a row to inspect the evidence on the right. Usage observations can be incomplete, especially for short launches.
-- **Storage.** Choose a directory to review its largest folders and files. Duplicate candidates are grouped by size, hashed locally, then compared byte by byte. Scans skip symlinks, repeated hard links and nested mounts. Limits and access errors are reported. Sizes are logical bytes.
+- **Storage.** Choose a directory to review its largest folders and files. Duplicate candidates are grouped by size, hashed locally, then compared byte by byte. Scans skip symlinks, repeated hard links and nested mounts. Size counting continues beyond 200,000 entries. Duplicate analysis has separate limits of 300,000 nonempty candidates, 2 GiB of hashing and 4 GiB of verification. Reaching those limits does not truncate folder totals. Sizes are logical file bytes and can differ from allocated disk space.
 - **Photos.** JPEG and PNG files are compared locally using perceptual hashes. Results are suggestions for visual review. Similar images can depict different content, and scan limits may omit images. Photo review never deletes files.
-- **Caches.** Review known user caches separately from downloaded system package archives. Scans are read-only and report traversal limits. Rebuilding caches may use bandwidth or cost startup time.
+- **Caches.** Review known user caches separately from downloaded system package archives. Cache and storage-location scans count all entries up to 16 directory levels and identify partial results by location. Thumbnail cleanup has its own separate safety limit. Rebuilding caches may use bandwidth or cost startup time.
 - **Leftovers.** Aurora compares curated application data locations against the installed inventory. Manual installations, alternate profiles and personal data can remain in these locations. Review each item yourself.
 - **Command lookup.** PATH entries are checked in order without executing candidate binaries. Shell aliases and functions can override this order.
 - **Updates.** Use the Updates filter to compare installed versions against local Pacman, APT and DNF indexes. Cached information may be stale. Refreshes and upgrades remain with your package manager.
@@ -120,7 +128,7 @@ For short-lived commands, `aurora launch -- git --version` explicitly starts the
 
 Local state lives in `$XDG_STATE_HOME/aurora` (default `~/.local/state/aurora`). Preferences live under `$XDG_CONFIG_HOME/aurora` (default `~/.config/aurora`). Tracking defaults to a 60-second interval and 365-day retention. Gaps and missed launches cannot establish inactivity.
 
-Manage rules in the Rules tab or CLI, or edit `rules.toml` directly.
+Manage rules in Settings or CLI, or edit `rules.toml` directly.
 
 ```sh
 ./target/debug/aurora policy show --json

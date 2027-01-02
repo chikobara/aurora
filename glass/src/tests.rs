@@ -92,8 +92,12 @@ fn render_demo() {
             }
         }
     }
+    // Appearance now lives under Settings. The old header slots are inert.
     click(&mut h, &mut a, 930., 52.);
     click(&mut h, &mut a, 1008., 52.);
+    assert!(!a.solid && !a.reduced);
+    click(&mut h, &mut a, 170., 242.);
+    click(&mut h, &mut a, 329., 242.);
     assert!(a.solid && a.reduced);
     capture(&mut h, &mut a, "solid");
 }

@@ -12,6 +12,8 @@ use toml_edit::{Array, DocumentMut, Item, value};
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    pub glass: bool,
+    pub motion: bool,
     pub tracking: bool,
     pub interval_seconds: u64,
     pub retention_days: u64,
@@ -20,6 +22,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            glass: true,
+            motion: true,
             tracking: false,
             interval_seconds: 60,
             retention_days: 365,
@@ -90,6 +94,16 @@ fn replace_value(doc: &mut DocumentMut, key: &str, new: Item) {
     } else {
         doc.insert(key, new);
     }
+}
+pub fn set_appearance(glass: bool, motion: bool) -> Result<()> {
+    save_appearance(&config()?.join("config.toml"), glass, motion)
+}
+fn save_appearance(path: &Path, glass: bool, motion: bool) -> Result<()> {
+    edit(path, |doc| {
+        replace_value(doc, "glass", value(glass));
+        replace_value(doc, "motion", value(motion));
+        Ok(())
+    })
 }
 pub fn set_tracking(enabled: bool) -> Result<()> {
     edit(&config()?.join("config.toml"), |doc| {
@@ -243,6 +257,20 @@ fn update(doc: &mut DocumentMut, name: &str, rule: Rule, days: u64, now: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn appearance_is_persistent_and_independent_of_tracking() {
+        let defaults = parse("").unwrap();
+        assert!(defaults.glass && defaults.motion);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::write(&path, "tracking = false # consent\ninterval_seconds = 42\n").unwrap();
+        save_appearance(&path, false, false).unwrap();
+        let text = read(&path).unwrap();
+        assert!(text.contains("# consent"));
+        let settings = parse(&text).unwrap();
+        assert!(!settings.glass && !settings.motion && !settings.tracking);
+        assert_eq!(settings.interval_seconds, 42);
+    }
     #[test]
     fn opt_in_is_explicit() {
         assert!(!parse("").unwrap().tracking);

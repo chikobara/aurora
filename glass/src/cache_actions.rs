@@ -31,7 +31,7 @@ impl CacheActions {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         self.message = None;
-        std::thread::spawn(move || {
+        crate::tray::spawn_job(move || {
             let _ = tx.send(work());
         });
     }

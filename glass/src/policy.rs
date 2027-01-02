@@ -88,7 +88,7 @@ impl Policy {
                 self.message = Some(if self.settings.is_some() {
                     "Settings saved. Scan results will refresh.".into()
                 } else {
-                    "Settings saved, but reloading failed. Reopen Rules to retry.".into()
+                    "Settings saved, but reloading failed. Reopen Settings to retry.".into()
                 });
                 true
             }
@@ -99,7 +99,14 @@ impl Policy {
         }
     }
     /// Returns true after a successful write so the caller can refresh the scan.
-    pub(super) fn show(&mut self, ctx: &mut Context, area: Rect, demo: bool) -> bool {
+    pub(super) fn show(
+        &mut self,
+        ctx: &mut Context,
+        area: Rect,
+        demo: bool,
+        solid: &mut bool,
+        reduced: &mut bool,
+    ) -> bool {
         if !self.loaded || self.demo != demo {
             self.load(demo);
         }
@@ -108,13 +115,28 @@ impl Policy {
         Panel::new("policy", area).padding(25.).show(ctx, |ui| {
             ScrollArea::new().id("policy-scroll").height(area.height() - 52.).show(ui, |ui| {
                 ui.spacing = 12.;
-                ui.heading("Rules and activity settings");
-                note(ui, "Control observation, review periods and package exceptions.", 16., SOFT);
+                ui.heading("Settings");
+                ui.heading("Appearance");
+                let (mut glass, mut motion) = (!*solid, !*reduced);
+                ui.horizontal(|ui| {
+                    ui.toggle(&mut glass, "Glass");
+                    ui.space(30.);
+                    ui.toggle(&mut motion, "Motion");
+                });
+                if (glass, motion) != (!*solid, !*reduced) {
+                    *solid = !glass;
+                    *reduced = !motion;
+                    if !demo && let Err(e) = preferences::set_appearance(glass, motion) {
+                        self.message = Some(format!("Appearance changed for this session only. {e:#}"));
+                    }
+                    ui.ctx.request_repaint();
+                }
+                note(ui, "Turn off Glass for solid panels or Motion to reduce animation.", 14., SOFT);
                 if let Some(msg) = &self.message {
                     let reveal = motion::reveal(ui, Id::new("policy-message"), msg, 0.4);
                     note(ui, msg, 15., WHITE.lerp(Color::ORANGE, reveal));
                 }
-                if demo { note(ui, "Demo settings are illustrative. Changes are disabled.", 14., SOFT); }
+                if demo { note(ui, "Demo appearance changes last for this session. Other settings are read-only.", 14., SOFT); }
                 let Some(settings) = &self.settings else {
                     if ui.button("Retry loading settings").clicked() { reload = true; }
                     return;

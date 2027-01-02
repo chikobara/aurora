@@ -132,7 +132,7 @@ impl Actions {
             self.base = None;
             self.optional.clear();
         }
-        std::thread::spawn(move || {
+        crate::tray::spawn_job(move || {
             let result = transaction::preview(&names).map_err(|e| format!("{e:#}"));
             let _ = tx.send(ResultMsg::Preview(result, include_optional));
         });
@@ -148,7 +148,7 @@ impl Actions {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.confirmed = false;
-        std::thread::spawn(move || {
+        crate::tray::spawn_job(move || {
             let result = preferences::set_rule(&name, rule, 30).map_err(|e| format!("{e:#}"));
             let _ = tx.send(ResultMsg::Changed(result));
         });
@@ -165,7 +165,7 @@ impl Actions {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.confirmed = false;
-        std::thread::spawn(move || {
+        crate::tray::spawn_job(move || {
             let result = transaction::execute(&plan, false).map_err(|e| format!("{e:#}"));
             let _ = tx.send(ResultMsg::Changed(result));
         });
