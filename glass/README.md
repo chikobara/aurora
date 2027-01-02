@@ -12,6 +12,10 @@ For a quick demo with synthetic data, run this from the repository root with Rus
 cargo run --locked --manifest-path glass/Cargo.toml -- --demo
 ```
 
+Use `./target/debug/aurora-glass --scan` from the repository root after building both components to open a live checkup. A scan does not start cleanup or enable usage tracking.
+
+The Files selector sits above the path field. Select a package row to inspect its evidence. A mint line marks the current row. A checkmark means the package was added to the separate removal selection. Switch Motion to Still to skip the animated highlights, result transitions and chart interpolation.
+
 ## From a scan to a decision
 
 1. **Overview** starts a package, cache and app data scan. A live scan tries the user service, then falls back to direct inventory if the service is unavailable. Check the notes when a source is incomplete.
@@ -32,7 +36,7 @@ The Vulkan test drives the UI with synthetic clicks and text input. It writes sc
 
 ```sh
 cargo test --locked --manifest-path glass/Cargo.toml
-cargo test --locked --manifest-path glass/Cargo.toml render_demo -- --ignored
+cargo test --locked --manifest-path glass/Cargo.toml -- --ignored --test-threads=1 render_demo files_header_at_minimum_size package_selection_motion
 ```
 
 The optional `record_demo` test uses FFmpeg with libx264 to record the synthetic walkthrough. The separate `live_inventory` test reads the local inventory, prints counts and may save a scan snapshot through the service.

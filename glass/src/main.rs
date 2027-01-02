@@ -3,6 +3,7 @@ mod activity;
 mod cache_actions;
 mod data;
 mod files;
+mod motion;
 mod policy;
 mod review;
 mod sky;
@@ -194,7 +195,9 @@ fn scanner(ui: &mut Ui, c: Vec2, r: f32, busy: bool, done: bool, reduced: bool) 
             Tuning::PRESS,
         )
     };
-    let r = r * k;
+    let reveal = motion::reveal(ui, id.with("outcome"), (busy, done), 0.46);
+    let pulse = (reveal * PI).sin();
+    let r = r * k * (1. + 0.032 * pulse);
     let t = if reduced { 0. } else { ui.ctx.time as f32 };
     let phase = if busy { t * 3.1 } else { 0. };
     let lens = Rect::from_center_size(c, Vec2::splat(1.54 * r));
@@ -512,8 +515,11 @@ impl Aurora {
                         s.cache.entries.len()
                     ),
                     _ => format!(
-                        "{} leftovers · {} locations",
-                        s.leftovers.len(),
+                        "{} · {} locations",
+                        match s.leftovers.len() {
+                            1 => "1 possible leftover".into(),
+                            n => format!("{n} possible leftovers"),
+                        },
                         s.resources.entries.len()
                     ),
                 },
@@ -534,13 +540,22 @@ impl Aurora {
                     Tuning::PRESS,
                 )
             };
-            let card = card.translate(vec2(0., -lift));
+            let phase = motion::reveal(
+                ui,
+                id.with("summary"),
+                (scanned, busy),
+                0.30 + 0.07 * i as f32,
+            );
+            let press = motion::value(ui, id.with("press"), resp.held as u8 as f32, Tuning::PRESS);
+            let card = card.shrink(2. * press).translate(vec2(0., -lift));
             ui.glass(id.with("panel"), card, 25., ui.ctx.theme.regular, false);
             let start = card.min + vec2(21., 18.);
             let color = COLORS[i];
-            ui.painter().icon(start + vec2(13., 13.), 28., icon, color);
+            let icon_size = 28. + 4. * (PI * phase).sin() + 0.4 * lift;
+            ui.painter()
+                .icon(start + vec2(13., 13.), icon_size, icon, color);
             ui.painter().icon(
-                vec2(card.max.x - 28., start.y + 12.),
+                vec2(card.max.x - 28. + 0.75 * lift, start.y + 12.),
                 18.,
                 Icon::ChevronRight,
                 SOFT,
@@ -556,11 +571,11 @@ impl Aurora {
             );
             label(
                 ui,
-                start + vec2(0., 73.),
+                start + vec2(0., 73. + 6. * (1. - phase)),
                 &sub,
                 14.,
                 Weight::Regular,
-                SOFT,
+                SOFT.fade(0.55 + 0.45 * phase),
                 cw - 34.,
             );
             if resp.clicked() {
@@ -574,8 +589,10 @@ impl Aurora {
             let bar = rect(x + 196., y + 6., width * 0.19, 6.);
             ui.painter().fill(bar, Corner::Capsule, Color::white(0.18));
             let used = total.saturating_sub(free) as f32 / total.max(1) as f32;
+            let fill = motion::value(ui, Id::new("space-used"), used, Tuning::SMOOTH)
+                * motion::reveal(ui, Id::new("space-in"), (), 0.48);
             ui.painter().gradient(
-                Rect::from_min_size(bar.min, vec2(bar.width() * used, 6.)),
+                Rect::from_min_size(bar.min, vec2(bar.width() * fill.clamp(0., 1.), 6.)),
                 Corner::Capsule,
                 MINT,
                 COLORS[0],
@@ -597,6 +614,10 @@ impl Aurora {
 }
 fn main() -> Result<(), String> {
     let demo = std::env::args().any(|a| a == "--demo");
+    let mut app = Aurora::new(demo);
+    if std::env::args().any(|a| a == "--scan") {
+        app.start(0.);
+    }
     run(
         Options {
             title: "Aurora Glass".into(),
@@ -604,7 +625,7 @@ fn main() -> Result<(), String> {
             min_size: Some((920., 680.)),
             ..Default::default()
         },
-        Aurora::new(demo),
+        app,
     )
 }
 #[cfg(test)]

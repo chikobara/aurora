@@ -1,4 +1,4 @@
-use super::label;
+use super::{label, motion};
 use rust_glass::prelude::*;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -257,6 +257,20 @@ impl Activity {
         Panel::new("activity-body", body)
             .padding(19.)
             .show(ctx, |ui| {
+                let page_reveal =
+                    motion::reveal(ui, Id::new("activity-page-reveal"), self.page, 0.32);
+                // Keep the content and its hit targets fixed while the tab accent settles.
+                let accent = rect(
+                    body.min.x + 19.,
+                    body.min.y + 5.,
+                    (body.width() - 38.) * page_reveal,
+                    2.,
+                );
+                ui.painter().fill(
+                    accent,
+                    Corner::Capsule,
+                    ACCENT.fade(0.65 * (1. - page_reveal)),
+                );
                 let height = ui.available_height();
                 ScrollArea::new()
                     .id(match self.page {
@@ -267,11 +281,17 @@ impl Activity {
                     .height(height)
                     .show(ui, |ui| {
                         if let Some(e) = &self.error {
-                            ui.styled_text(e, TextStyle::new(15.), WARN);
+                            let reveal = motion::reveal(ui, Id::new("activity-error"), e, 0.35);
+                            ui.styled_text(e, TextStyle::new(15.), Color::WHITE.lerp(WARN, reveal));
                             ui.space(8.);
                         }
                         if let Some(m) = &self.message {
-                            ui.styled_text(m, TextStyle::new(15.), ACCENT);
+                            let reveal = motion::reveal(ui, Id::new("activity-message"), m, 0.35);
+                            ui.styled_text(
+                                m,
+                                TextStyle::new(15.),
+                                Color::WHITE.lerp(ACCENT, reveal),
+                            );
                             ui.space(8.);
                         }
                         match self.page {
@@ -313,14 +333,17 @@ impl Activity {
             INK,
             cw - 26.,
         );
+        let cpu_text = cpu
+            .map(|n| format!("{n:.0}%"))
+            .unwrap_or_else(|| "Unavailable".into());
+        let cpu_reveal = motion::reveal(ui, Id::new("activity-cpu-reading"), &cpu_text, 0.35);
         label(
             ui,
             a.min + vec2(13., 39.),
-            &cpu.map(|n| format!("{n:.0}%"))
-                .unwrap_or_else(|| "Unavailable".into()),
+            &cpu_text,
             23.,
             Weight::Semibold,
-            INK,
+            ACCENT.lerp(INK, cpu_reveal),
             cw - 26.,
         );
         let plot = rect(a.min.x + 14., a.min.y + 77., cw - 28., 30.);
@@ -333,17 +356,31 @@ impl Activity {
         );
         let n = self.cpu_history.len();
         if n > 1 {
-            let point = |i: usize| {
-                let value = self.cpu_history[i].max(0.).min(max) / max;
-                plot.min
-                    + vec2(
-                        plot.width() * i as f32 / (n - 1) as f32,
-                        plot.height() * (1. - value as f32),
+            let points: Vec<_> = (0..n)
+                .map(|i| {
+                    let target = (self.cpu_history[i].clamp(0., max) / max) as f32;
+                    let value = motion::value(
+                        ui,
+                        Id::new(("activity-cpu-point", i)),
+                        target,
+                        Tuning::SMOOTH,
                     )
-            };
-            for i in 1..n {
-                ui.painter().line(point(i - 1), point(i), 2., ACCENT);
+                    .clamp(0., 1.);
+                    plot.min
+                        + vec2(
+                            plot.width() * i as f32 / (n - 1) as f32,
+                            plot.height() * (1. - value),
+                        )
+                })
+                .collect();
+            for pair in points.windows(2) {
+                ui.painter().line(pair[0], pair[1], 2., ACCENT);
             }
+            ui.painter().fill(
+                rect(points[n - 1].x - 2., points[n - 1].y - 2., 4., 4.),
+                Corner::Capsule,
+                ACCENT,
+            );
         } else {
             label(
                 ui,
@@ -364,23 +401,28 @@ impl Activity {
             INK,
             cw - 26.,
         );
+        let memory_text = ratio
+            .map(|r| format!("{:.0}%", 100. * r))
+            .unwrap_or_else(|| "Unavailable".into());
+        let memory_reveal =
+            motion::reveal(ui, Id::new("activity-memory-reading"), &memory_text, 0.35);
         label(
             ui,
             b.min + vec2(13., 39.),
-            &ratio
-                .map(|r| format!("{:.0}%", 100. * r))
-                .unwrap_or_else(|| "Unavailable".into()),
+            &memory_text,
             23.,
             Weight::Semibold,
-            INK,
+            ACCENT.lerp(INK, memory_reveal),
             cw - 26.,
         );
         let bar = rect(b.min.x + 14., b.min.y + 80., cw - 28., 7.);
         ui.painter().fill(bar, Corner::Capsule, Color::white(0.16));
         let ratio = ratio.unwrap_or(0.).clamp(0., 1.) as f32;
-        if ratio > 0. {
+        let fill =
+            motion::value(ui, Id::new("activity-memory-bar"), ratio, Tuning::SMOOTH).clamp(0., 1.);
+        if fill > 0. {
             ui.painter().fill(
-                rect(bar.min.x, bar.min.y, bar.width() * ratio, 7.),
+                rect(bar.min.x, bar.min.y, bar.width() * fill, 7.),
                 Corner::Capsule,
                 if ratio >= 0.9 { WARN } else { ACCENT },
             );
@@ -412,24 +454,32 @@ impl Activity {
             INK,
             cw - 26.,
         );
+        let battery_text = battery
+            .map(|n| format!("{n}%"))
+            .unwrap_or_else(|| "Unavailable".into());
+        let battery_reveal =
+            motion::reveal(ui, Id::new("activity-battery-reading"), &battery_text, 0.35);
         label(
             ui,
             c.min + vec2(13., 39.),
-            &battery
-                .map(|n| format!("{n}%"))
-                .unwrap_or_else(|| "Unavailable".into()),
+            &battery_text,
             23.,
             Weight::Semibold,
-            INK,
+            ACCENT.lerp(INK, battery_reveal),
             cw - 26.,
         );
         let bar = rect(c.min.x + 14., c.min.y + 80., cw - 28., 7.);
         ui.painter().fill(bar, Corner::Capsule, Color::white(0.16));
-        if let Some(n) = battery
-            && n > 0
-        {
+        let fill = motion::value(
+            ui,
+            Id::new("activity-battery-bar"),
+            battery.unwrap_or(0) as f32 / 100.,
+            Tuning::SMOOTH,
+        )
+        .clamp(0., 1.);
+        if fill > 0. {
             ui.painter().fill(
-                rect(bar.min.x, bar.min.y, bar.width() * n as f32 / 100., 7.),
+                rect(bar.min.x, bar.min.y, bar.width() * fill, 7.),
                 Corner::Capsule,
                 ACCENT,
             );

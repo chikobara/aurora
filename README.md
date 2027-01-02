@@ -18,7 +18,7 @@ cargo build --locked --manifest-path glass/Cargo.toml --target-dir target
 ./target/debug/aurora-glass --demo
 ```
 
-Omit `--demo` for local inventory. The first build command alone produces the headless tools. The previous GTK4 client remains an optional source build with `cargo build --locked --features gui --bin aurora-gtk`.
+Use `./target/debug/aurora-glass --scan` to open the desktop and start a local inventory immediately. Omit both flags to start on the welcome screen. The first build command alone produces the headless tools. The previous GTK4 client remains an optional source build with `cargo build --locked --features gui --bin aurora-gtk`.
 
 ## Desktop navigation
 

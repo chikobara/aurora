@@ -245,7 +245,13 @@ impl Actions {
             return;
         }
         ui.heading("Removal selection");
-        note(ui, &format!("{} selected", self.selected.len()), 15., WHITE);
+        motion::feedback(
+            ui,
+            Id::new("selection-count"),
+            &format!("{} selected", self.selected.len()),
+            15.,
+            WHITE,
+        );
         for name in self.selected.clone() {
             note(ui, &name, 14., SOFT);
         }
@@ -359,7 +365,7 @@ impl Actions {
             note(ui, "Working…", 15., SOFT);
         }
         if let Some(msg) = &self.message {
-            note(ui, msg, 14., Color::ORANGE);
+            motion::feedback(ui, Id::new("package-message"), msg, 14., Color::ORANGE);
         }
     }
 }

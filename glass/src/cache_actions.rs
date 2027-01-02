@@ -237,13 +237,16 @@ impl CacheActions {
         let Some(files) = &self.files else {
             return changed;
         };
-        note(
+        motion::feedback(
             ui,
+            Id::new("thumbnail-count"),
             &format!(
                 "{} candidates · {} selected · up to 1,000 shown",
                 files.len(),
                 self.selected.len()
             ),
+            14.,
+            SOFT,
         );
         let mut toggle = None;
         for file in files.iter().skip(self.page * 20).take(20) {

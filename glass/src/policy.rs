@@ -110,17 +110,31 @@ impl Policy {
                 ui.spacing = 12.;
                 ui.heading("Rules and activity settings");
                 note(ui, "Control observation, review periods and package exceptions.", 16., SOFT);
-                if let Some(msg) = &self.message { note(ui, msg, 15., Color::ORANGE); }
+                if let Some(msg) = &self.message {
+                    let reveal = motion::reveal(ui, Id::new("policy-message"), msg, 0.4);
+                    note(ui, msg, 15., WHITE.lerp(Color::ORANGE, reveal));
+                }
                 if demo { note(ui, "Demo settings are illustrative. Changes are disabled.", 14., SOFT); }
                 let Some(settings) = &self.settings else {
                     if ui.button("Retry loading settings").clicked() { reload = true; }
                     return;
                 };
-                let _ = settings;
+                let saved_tracking = settings.tracking;
                 ui.separator();
                 ui.heading("Activity tracking");
                 note(ui, "Tracking is opt-in. The activity service samples running applications while enabled. Short-lived applications may be missed.", 15., SOFT);
                 ui.checkbox(&mut self.tracking, "Enable activity tracking");
+                let tracking_reveal = motion::reveal(
+                    ui, Id::new("policy-tracking-state"), self.tracking, 0.3,
+                );
+                let tracking_color = if self.tracking { MINT } else { SOFT };
+                let tracking_status = match (self.tracking, self.tracking == saved_tracking) {
+                    (true, true) => "Tracking enabled",
+                    (false, true) => "Tracking disabled",
+                    (true, false) => "Tracking on selected · Unsaved",
+                    (false, false) => "Tracking off selected · Unsaved",
+                };
+                note(ui, tracking_status, 14., WHITE.lerp(tracking_color, tracking_reveal));
                 ui.horizontal(|ui| {
                     ui.label("Sampling interval (seconds)");
                     ui.add(TextEdit::new(&mut self.interval).width(92.));
@@ -153,7 +167,10 @@ impl Policy {
                     }
                 });
                 let (category, default_days) = CATEGORY_DEFAULTS[self.category];
-                note(ui, &format!("{category} · Default {default_days} days"), 17., WHITE);
+                let category_reveal = motion::reveal(
+                    ui, Id::new("policy-category"), self.category, 0.32,
+                );
+                note(ui, &format!("{category} · Default {default_days} days"), 17., MINT.lerp(WHITE, category_reveal));
                 ui.horizontal(|ui| {
                     ui.label("Override (days)");
                     ui.add(TextEdit::new(&mut self.category_days).hint("Default").width(92.));

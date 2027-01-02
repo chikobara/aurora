@@ -66,7 +66,8 @@ fn render_demo() {
         capture(&mut h, &mut a, name);
         if i == 0 {
             for (j, sub) in ["copies", "photos", "trash"].iter().enumerate() {
-                click(&mut h, &mut a, 805. + 77. * j as f32, 140.);
+                click(&mut h, &mut a, 820. + 92. * j as f32, 137.);
+                assert_eq!(a.files.selected_page(), j + 1);
                 capture(&mut h, &mut a, sub);
                 if j == 2 {
                     click(&mut h, &mut a, 226., 389.);
@@ -158,19 +159,23 @@ fn record_demo() {
         let input = match frame {
             22 => vec![Event::PointerMoved(vec2(151., 385.))],
             101 => vec![Event::PointerMoved(vec2(204., 586.))],
+            123 => vec![Event::PointerMoved(vec2(220., 381.))],
             145 => vec![Event::PointerMoved(vec2(901., 136.))],
             182 => vec![Event::PointerMoved(vec2(484., 51.))],
             224 => vec![Event::PointerMoved(vec2(637., 51.))],
-            263 => vec![Event::PointerMoved(vec2(882., 140.))],
+            263 => vec![Event::PointerMoved(vec2(912., 137.))],
             303 => vec![Event::PointerMoved(vec2(714., 51.))],
             344 => vec![Event::PointerMoved(vec2(330., 51.))],
-            27 | 113 | 152 | 187 | 230 | 267 | 308 | 349 => vec![Event::PointerDown],
-            31 | 117 | 157 | 192 | 234 | 271 | 312 | 353 => vec![Event::PointerUp],
+            27 | 113 | 127 | 152 | 187 | 230 | 267 | 308 | 349 => vec![Event::PointerDown],
+            31 | 117 | 131 | 157 | 192 | 234 | 271 | 312 | 353 => vec![Event::PointerUp],
             _ => vec![],
         };
         h.step(&mut a, 1. / 30., &input);
         if frame == 130 {
             assert_eq!(a.tab, 1);
+        }
+        if frame == 142 {
+            assert_eq!(a.entries[0][a.detail.unwrap()].name, "linux");
         }
         if frame == 168 {
             assert!(a.orphans);
@@ -183,4 +188,62 @@ fn record_demo() {
     drop(pipe);
     assert!(movie.wait().unwrap().success());
     assert_eq!(a.tab, 0);
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn files_header_at_minimum_size() {
+    let mut a = Aurora::new(true);
+    a.tab = 4;
+    let mut h = Headless::new(920, 680, 1.).unwrap();
+    a.setup(&mut h.ctx);
+    h.settle(&mut a, 0.6);
+    for page in [3, 1, 2, 0] {
+        let x = 541. + 92. * page as f32;
+        click(&mut h, &mut a, x, 137.);
+        assert_eq!(a.files.selected_page(), page);
+        // The gap below the rightmost tab must not activate Trash.
+        click(&mut h, &mut a, 817., 163.);
+        assert_eq!(a.files.selected_page(), page);
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn package_selection_motion() {
+    let mut a = Aurora::new(true);
+    a.tab = 1;
+    let scan = data::scan(true).unwrap();
+    a.entries = review::index(&scan);
+    a.scan = Some(scan);
+    let mut h = Headless::new(1120, 760, 1.).unwrap();
+    a.setup(&mut h.ctx);
+    h.settle(&mut a, 0.6);
+    // Compare only the left hand highlight, independent of the pointer,
+    // detail text, animations elsewhere in the window or the background.
+    let marker = |h: &mut Headless| {
+        let pixels = h.pixels();
+        (371..389)
+            .flat_map(|y| {
+                let start = (y * 1120 + 86) * 4;
+                pixels[start..start + 16].iter().copied()
+            })
+            .collect::<Vec<_>>()
+    };
+    click(&mut h, &mut a, 220., 381.);
+    assert_eq!(a.entries[0][a.detail.unwrap()].name, "linux");
+    let start = marker(&mut h);
+    h.settle(&mut a, 0.6);
+    assert_ne!(start, marker(&mut h), "selection should ease into place");
+    a.reduced = true;
+    click(&mut h, &mut a, 230., 441.);
+    click(&mut h, &mut a, 220., 381.);
+    let start = marker(&mut h);
+    h.settle(&mut a, 0.6);
+    assert_eq!(
+        start,
+        marker(&mut h),
+        "Still mode must snap to the final state"
+    );
+    assert!(!a.actions.selected("linux"));
 }

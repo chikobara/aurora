@@ -409,23 +409,25 @@ impl Files {
         let mut page = self.page;
         let mut scan = false;
         let mut load = false;
-        TabBar::new(
-            &mut page,
-            &[
-                (Icon::Folder, "Storage"),
-                (Icon::Layers, "Copies"),
-                (Icon::Grid, "Photos"),
-                (Icon::Trash, "Trash"),
-            ],
-        )
-        .max_width(414.)
-        .show_at(
-            ctx,
-            Id::new("files-tabs"),
-            vec2(area.max.x - 207., area.min.y + 24.),
-        );
         region(ctx, "files-head", area, |ui| {
-            label(ui, area.min, "Files", 35., Weight::Bold, WHITE, 180.);
+            label(ui, area.min, "Files", 35., Weight::Bold, WHITE, 100.);
+            // Keep the entire control on the title row, aligned to the
+            // panel's right edge. The path field starts 14 points below it.
+            let modes = rect(area.max.x - 368., area.min.y + 2., 368., 38.);
+            ui.in_rect("files-tabs", modes, |ui| {
+                ui.add_enabled(!busy && !planning, |ui| {
+                    ui.add(
+                        Segmented::new(&mut page, &["Storage", "Copies", "Photos", "Trash"])
+                            .width(modes.width())
+                            .scale(modes.height() / 34.)
+                            .track_color(Color::hex(0x101f40).fade(0.82))
+                            .thumb_color(Color::hex(0x2266a7)),
+                    );
+                });
+            });
+            if busy || planning {
+                page = self.page;
+            }
             if page != 3 {
                 if !demo {
                     ui.in_rect(
@@ -463,7 +465,7 @@ impl Files {
                     "scan",
                     rect(area.max.x - 101., area.min.y + 54., 101., 44.),
                     |ui| {
-                        scan = ui
+                        scan |= ui
                             .add(Button::new(if busy { "Working…" } else { "Review" }).width(100.))
                             .clicked();
                     },
@@ -487,7 +489,7 @@ impl Files {
                 );
             }
         });
-        if page != self.page && !busy && !planning {
+        if page != self.page {
             self.page = page;
             self.message = None;
         }
@@ -507,6 +509,21 @@ impl Files {
             area.height() - 109.,
         );
         Panel::new("files-body", body).padding(20.).show(ctx, |ui| {
+            // The accent stays inside the panel, leaving every control in place.
+            let progress = crate::motion::reveal(
+                ui,
+                Id::new("files-view-reveal"),
+                (self.page, planning, busy),
+                0.24,
+            );
+            let accent = rect(
+                body.min.x + 20.,
+                body.min.y + 5.,
+                (body.width() - 40.).max(0.) * progress,
+                2.,
+            );
+            ui.painter()
+                .fill(accent, 1., FILE_TINT.fade(0.65 * (1. - progress)));
             if planning {
                 self.plan_view(ui, demo, busy);
                 return;
@@ -589,6 +606,7 @@ impl Files {
             Color::hex(0x82a1ff),
         ];
         let frame = ui.allocate(vec2(ui.available_width(), 22.));
+        let progress = crate::motion::reveal(ui, Id::new("files-storage-map"), &folder, 0.32);
         ui.painter().fill(frame, 10., Color::white(0.13));
         if total > 0 {
             let mut used = 0u64;
@@ -596,6 +614,7 @@ impl Files {
                 let start = used as f64 / total as f64;
                 used = used.saturating_add(d.bytes).min(total);
                 let end = used as f64 / total as f64;
+                let end = end.min(progress as f64);
                 if end > start {
                     let segment = rect(
                         frame.min.x + frame.width() * start as f32,
@@ -620,15 +639,18 @@ impl Files {
         let mut next = None;
         for (i, d) in dirs.iter().take(200).enumerate() {
             let name = d.path.file_name().unwrap_or_default().to_string_lossy();
-            if i < 5 {
-                let swatch = ui.allocate(vec2(12., 12.));
-                ui.painter().fill(swatch, 4., palette[i]);
-            }
             let caption = format!("{}     ·     {}", name, human(d.bytes));
             ui.scope_id(Id::new(&d.path), |ui| {
-                if ui.add(Button::new(&caption).icon(Icon::Folder)).clicked() {
-                    next = Some(d.path.clone());
-                }
+                ui.horizontal(|ui| {
+                    if i < 5 {
+                        let space = ui.allocate(vec2(12., 36.));
+                        let swatch = Rect::from_center_size(space.center(), Vec2::splat(12.));
+                        ui.painter().fill(swatch, 4., palette[i]);
+                    }
+                    if ui.add(Button::new(&caption).icon(Icon::Folder)).clicked() {
+                        next = Some(d.path.clone());
+                    }
+                });
             });
         }
         if dirs.len() > 200 {
@@ -840,6 +862,8 @@ impl Files {
                 ),
             );
             if let (Some(ids), Some(previews)) = (self.preview_ids, self.preview.as_ref()) {
+                let progress =
+                    crate::motion::reveal(ui, Id::new("files-photo-reveal"), index, 0.28);
                 let width = (ui.available_width() - 12.) / 2.;
                 let frame = ui.allocate(vec2(ui.available_width(), 170.));
                 for i in 0..2 {
@@ -854,11 +878,11 @@ impl Files {
                     let scale = ((width - 12.) / p.width as f32).min(154. / p.height as f32);
                     let size = vec2(p.width as f32 * scale, p.height as f32 * scale);
                     ui.painter().image(
-                        Rect::from_center_size(card.center(), size),
+                        Rect::from_center_size(card.center(), size * (0.97 + 0.03 * progress)),
                         6.,
                         ids[i],
                         rect(0., 0., 1., 1.),
-                        WHITE,
+                        WHITE.fade(progress),
                     );
                 }
             } else {
@@ -939,6 +963,10 @@ impl Files {
         if let Some(purge) = action {
             self.plan_trash(demo, purge);
         }
+    }
+    #[cfg(test)]
+    pub(super) fn selected_page(&self) -> usize {
+        self.page
     }
     #[cfg(test)]
     pub(super) fn demo_state(&self) -> (usize, Option<bool>, usize) {
@@ -1127,22 +1155,36 @@ fn choice_row(
             size
         ),
     );
-    if selected || response.hovered {
-        ui.painter().fill(
-            r,
-            14.,
-            if selected {
-                FILE_TINT.fade(0.19)
-            } else {
-                Color::white(0.065)
-            },
-        );
+    let selection = crate::motion::value(
+        ui,
+        id.with("selection"),
+        if selected { 1. } else { 0. },
+        Tuning::PRESS,
+    )
+    .clamp(0., 1.);
+    let hover = crate::motion::value(
+        ui,
+        id.with("hover"),
+        if response.hovered { 1. } else { 0. },
+        Tuning::PRESS,
+    );
+    if hover > 0.001 {
+        ui.painter().fill(r, 14., Color::white(0.065 * hover));
+    }
+    if selection > 0.001 {
+        ui.painter().fill(r, 14., FILE_TINT.fade(0.19 * selection));
     }
     ui.painter().icon(
         r.min + vec2(22., 29.),
         21.,
-        if selected { Icon::Check } else { Icon::Folder },
-        FILE_TINT,
+        Icon::Folder,
+        FILE_TINT.fade(1. - selection),
+    );
+    ui.painter().icon(
+        r.min + vec2(22., 29.),
+        19. + 3. * selection,
+        Icon::Check,
+        FILE_TINT.fade(selection),
     );
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     label(

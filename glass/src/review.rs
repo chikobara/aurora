@@ -308,6 +308,21 @@ impl Aurora {
                 if reset {
                     rust_glass::widgets::scroll::set_scroll_offset(ui, "items", vec2(0., 0.));
                 }
+                let list_phase = motion::reveal(
+                    ui,
+                    ui.make_id("results-change"),
+                    (
+                        tab,
+                        &needle,
+                        self.orphans,
+                        self.suggested,
+                        self.updates_only,
+                        self.resources_only,
+                        self.actions.by_inactivity,
+                        matches.len(),
+                    ),
+                    0.24,
+                );
                 if matches.is_empty() {
                     note(
                         ui,
@@ -326,6 +341,7 @@ impl Aurora {
                     .id("items")
                     .height(ui.available_height())
                     .show_rows(ui, 62., matches.len(), |ui, range| {
+                        let first = range.start;
                         for n in range {
                             let i = matches[n];
                             let row = &list[i];
@@ -338,17 +354,60 @@ impl Aurora {
                             }
                             let active =
                                 Some(i) == self.detail.or_else(|| matches.first().copied());
-                            if active || response.hovered {
-                                ui.painter().fill(
+                            // Leave the entire row clickable while only its paint moves.
+                            let selected = motion::value(
+                                ui,
+                                id.with("active"),
+                                active as u8 as f32,
+                                Tuning::SMOOTH,
+                            )
+                            .clamp(0., 1.);
+                            let hover = motion::value(
+                                ui,
+                                id.with("hover"),
+                                response.hovered as u8 as f32,
+                                Tuning::SNAP,
+                            );
+                            let press = motion::value(
+                                ui,
+                                id.with("press"),
+                                response.held as u8 as f32,
+                                Tuning::PRESS,
+                            );
+                            let queued = tab == 1 && self.actions.selected(&row.name);
+                            let tick = motion::value(
+                                ui,
+                                id.with("queued"),
+                                queued as u8 as f32,
+                                Tuning::PRESS,
+                            )
+                            .max(0.);
+                            let delay = 0.06 * (n - first).min(5) as f32;
+                            let enter = ((list_phase - delay) / (1. - delay)).clamp(0., 1.);
+                            let r = r.shrink2(vec2(3. * press, 1. + 1.5 * press));
+                            let opacity = ui.opacity;
+                            ui.opacity *= 0.5 + 0.5 * enter;
+                            if selected > 0.001 || hover > 0.001 {
+                                let mut paint = ui.painter();
+                                paint.gradient(
                                     r,
                                     15.,
-                                    if active {
-                                        tint.fade(0.19)
-                                    } else {
-                                        Color::white(0.065)
-                                    },
+                                    tint.fade(0.25 * selected + 0.085 * hover),
+                                    tint.fade(0.11 * selected + 0.045 * hover),
+                                    vec2(1., 0.),
                                 );
+                                if selected > 0.001 {
+                                    let marker = Rect::from_center_size(
+                                        vec2(r.min.x + 3., r.center().y),
+                                        vec2(3., 29. * selected),
+                                    );
+                                    paint.fill(marker, Corner::Capsule, MINT.fade(selected));
+                                }
                             }
+                            let r = r.translate(vec2(
+                                4. * selected + 2. * hover - 2. * press,
+                                6. * (1. - enter),
+                            ));
                             let (symbol, color) = if row.orphan {
                                 (Icon::Layers, COLORS[2])
                             } else if row.suggested {
@@ -356,17 +415,26 @@ impl Aurora {
                             } else {
                                 (icon, tint)
                             };
-                            ui.painter()
-                                .icon(r.min + vec2(25., 31.), 21., symbol, color);
-                            let display_name = if tab == 1 && self.actions.selected(&row.name) {
-                                format!("✓ {}", row.name)
-                            } else {
-                                row.name.clone()
-                            };
+                            let center = r.min + vec2(25., 31.);
+                            if tick < 1. {
+                                ui.painter().icon(
+                                    center,
+                                    (21. + 2. * selected) * (1. - 0.25 * tick),
+                                    symbol,
+                                    color.fade(1. - tick),
+                                );
+                            }
+                            if tick > 0.001 {
+                                let circle =
+                                    Rect::from_center_size(center, Vec2::splat(25. * tick));
+                                let mut painter = ui.painter();
+                                painter.fill(circle, Corner::Capsule, MINT.fade(tick.min(1.)));
+                                painter.icon(center, 16. * tick, Icon::Check, Color::hex(0x062233));
+                            }
                             label(
                                 ui,
                                 r.min + vec2(48., 9.),
-                                &display_name,
+                                &row.name,
                                 16.,
                                 Weight::Semibold,
                                 WHITE,
@@ -388,8 +456,9 @@ impl Aurora {
                                 14.,
                                 Weight::Medium,
                                 WHITE,
-                                91.,
+                                88.,
                             );
+                            ui.opacity = opacity;
                         }
                     });
             });
@@ -397,6 +466,7 @@ impl Aurora {
         Panel::new(("evidence", tab), rects[1])
             .padding(25.)
             .show(ctx, |ui| {
+                let phase = motion::reveal(ui, Id::new("evidence-change"), (tab, chosen), 0.30);
                 ui.scope_id(Id::new((tab, chosen)), |ui| {
                     ScrollArea::new()
                         .height(rects[1].height() - 52.)
@@ -434,7 +504,7 @@ impl Aurora {
                                 }
                             }
                             if let Some(row) = chosen.and_then(|i| list.get(i)) {
-                                evidence(ui, row, tab, icon, tint);
+                                evidence(ui, row, tab, icon, tint, phase);
                                 if tab == 2
                                     && self.pending.is_none()
                                     && let Some(path) = row.path.as_deref()
@@ -459,10 +529,19 @@ impl Aurora {
     }
 }
 
-fn evidence(ui: &mut Ui, row: &Entry, tab: usize, icon: Icon, tint: Color) {
-    let badge = ui.allocate(vec2(53., 53.));
-    ui.painter().fill(badge, 16., tint.fade(0.18));
-    ui.painter().icon(badge.center(), 28., icon, tint);
+fn evidence(ui: &mut Ui, row: &Entry, tab: usize, icon: Icon, tint: Color, phase: f32) {
+    let opacity = ui.opacity;
+    ui.opacity *= 0.42 + 0.58 * phase;
+    let badge = ui.allocate(vec2(53., 53.)).shrink(6. * (1. - phase));
+    let mut paint = ui.painter();
+    paint.fill(badge, 16., tint.fade(0.18));
+    paint.stroke(
+        badge.expand(6. * phase),
+        17.,
+        1.5,
+        tint.fade(0.6 * (1. - phase)),
+    );
+    paint.icon(badge.center(), 20. + 8. * phase, icon, tint);
     let name_style = TextStyle::new(23.)
         .weight(Weight::Bold)
         .wrap(ui.available_width());
@@ -484,4 +563,5 @@ fn evidence(ui: &mut Ui, row: &Entry, tab: usize, icon: Icon, tint: Color) {
         _ => "This folder may contain personal data. Other installations may use it.",
     };
     note(ui, hint, 14., SOFT);
+    ui.opacity = opacity;
 }
