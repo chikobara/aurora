@@ -345,7 +345,11 @@ pub fn authorized_pacman(args: &[String]) -> Result<()> {
     let mut removal = Command::new("/usr/bin/pacman");
     removal.args(["-R", "--noconfirm"]);
     for directory in hook_dirs(std::str::from_utf8(&config.stdout)?)? {
-        removal.arg("--hookdir").arg(directory);
+        // Pacman tolerates an absent default hook directory in pacman.conf,
+        // but rejects the same missing path when passed as --hookdir.
+        if Path::new(directory).try_exists()? {
+            removal.arg("--hookdir").arg(directory);
+        }
     }
     let mut child = removal
         .env_clear()
