@@ -154,6 +154,7 @@ jobs:
                 cat /tmp/aurora-partial.log
                 exit 1
               fi
+              cat /tmp/aurora-partial.log
               grep -F 'Aurora fixture post-transaction failure' /tmp/aurora-partial.log
               grep -F 'Package changes may have already occurred' /tmp/aurora-partial.log
               if pacman -Q tree; then exit 1; fi

@@ -328,12 +328,31 @@ pub fn authorized_pacman(args: &[String]) -> Result<()> {
             args.join(" ")
         ),
     )?;
-    let mut child = Command::new("/usr/bin/pacman")
+    // Explicit --hookdir replaces Pacman's configured hook search paths.
+    // Read them from the system config, in order, before adding our own.
+    let config = Command::new("/usr/bin/pacman-conf")
         .env_clear()
         .env("PATH", "/usr/bin")
         .env("LC_ALL", "C")
         .current_dir("/")
-        .args(["-R", "--noconfirm", "--hookdir"])
+        .arg("HookDir")
+        .stdin(Stdio::null())
+        .output()?;
+    ensure!(
+        config.status.success() && config.stderr.is_empty(),
+        "Cannot verify Pacman hook directories"
+    );
+    let mut removal = Command::new("/usr/bin/pacman");
+    removal.args(["-R", "--noconfirm"]);
+    for directory in hook_dirs(std::str::from_utf8(&config.stdout)?)? {
+        removal.arg("--hookdir").arg(directory);
+    }
+    let mut child = removal
+        .env_clear()
+        .env("PATH", "/usr/bin")
+        .env("LC_ALL", "C")
+        .current_dir("/")
+        .arg("--hookdir")
         .arg(hooks.path())
         .arg("--")
         .args(names)
@@ -353,6 +372,18 @@ pub fn authorized_pacman(args: &[String]) -> Result<()> {
     );
     Ok(())
 }
+fn hook_dirs(config: &str) -> Result<Vec<&str>> {
+    let dirs = config.lines().collect::<Vec<_>>();
+    ensure!(
+        !dirs.is_empty()
+            && dirs
+                .iter()
+                .all(|d| Path::new(d).is_absolute() && !d.chars().any(char::is_control)),
+        "Invalid Pacman hook search path"
+    );
+    Ok(dirs)
+}
+
 fn check_diagnostics(
     mut input: impl std::io::Read,
     mut output: impl std::io::Write,
@@ -446,6 +477,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hook_search_preserves_order_and_refuses_ambiguous_paths() {
+        assert_eq!(
+            hook_dirs("/etc/pacman.d/hooks/\n/opt/site hooks/\n").unwrap(),
+            ["/etc/pacman.d/hooks/", "/opt/site hooks/"]
+        );
+        for v in ["", "relative/", "/ok/\n--untrusted", "/etc/test\rhook"] {
+            assert!(hook_dirs(v).is_err());
+        }
+    }
     #[test]
     fn post_transaction_error_is_distinct_from_a_warning() {
         let mut bytes = vec![b'x'; 8189];
