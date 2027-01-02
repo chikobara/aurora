@@ -1508,6 +1508,53 @@ mod thumbnail_tests {
     }
 
     #[test]
+    fn purging_one_session_keeps_other_trash_and_the_settings_backup() {
+        let (home, a, b, trash) = fixture();
+        let backup = home.path().join("settings-backup.tar");
+        fs::write(&backup, b"settings").unwrap();
+        let files = trash.join("files");
+        let info = trash.join("info");
+        for dir in [&files, &info] {
+            private_dir(dir).unwrap();
+        }
+        for i in 0..147 {
+            fs::write(files.join(format!("prior-{i}")), b"prior item").unwrap();
+            fs::write(info.join(format!("prior-{i}.trashinfo")), b"prior metadata").unwrap();
+        }
+        let paths: Vec<_> = (0..36)
+            .map(|i| {
+                let file = a.with_file_name(format!("{i:032x}.png"));
+                fs::copy(&a, &file).unwrap();
+                file
+            })
+            .collect();
+        let plan = prepare_cache_at(home.path(), &trash, &paths).unwrap();
+        let outcome = commit_cache(&plan).unwrap();
+        assert_eq!(outcome.moved.len(), 36);
+        let (records, _) = read_session(home.path(), &trash, &outcome.session).unwrap();
+        let ids = records
+            .into_iter()
+            .map(|(entry, _, _)| entry.id)
+            .collect::<Vec<_>>();
+        let selection = prepare_session_at(home.path(), &trash, &outcome.session, &ids).unwrap();
+        assert_eq!(purge(&selection).unwrap(), 36);
+        for dir in [&files, &info] {
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 147);
+        }
+        for i in 0..147 {
+            assert_eq!(
+                fs::read(files.join(format!("prior-{i}"))).unwrap(),
+                b"prior item"
+            );
+            assert_eq!(
+                fs::read(info.join(format!("prior-{i}.trashinfo"))).unwrap(),
+                b"prior metadata"
+            );
+        }
+        assert_eq!(fs::read(backup).unwrap(), b"settings");
+        assert!(a.exists() && b.exists());
+    }
+    #[test]
     fn selected_thumbnail_round_trip() {
         let (home, a, b, trash) = fixture();
         let p = prepare_cache_at(home.path(), &trash, std::slice::from_ref(&a)).unwrap();

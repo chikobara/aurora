@@ -191,3 +191,52 @@ fn trash_list_is_read_only_and_invalid_inputs_fail_closed() {
     assert_eq!(fs::read(outside).unwrap(), b"same content");
     assert!(!s.data.join("Trash").exists());
 }
+
+#[test]
+fn policy_cli_shares_settings_and_rejects_bad_thresholds() {
+    let sandbox = Sandbox::new();
+    let before = sandbox.json(&["policy", "show", "--json"]);
+    assert_eq!(before["settings"]["tracking"], false);
+    sandbox.ok(&[
+        "policy",
+        "settings",
+        "--interval-seconds",
+        "90",
+        "--retention-days",
+        "180",
+    ]);
+    sandbox.ok(&["policy", "category", "Browsers", "--days", "60"]);
+    sandbox.ok(&["policy", "package", "example", "--days", "42"]);
+    let settings = sandbox.json(&["--json", "policy", "show"]);
+    assert_eq!(settings["settings"]["interval_seconds"], 90);
+    assert_eq!(settings["settings"]["retention_days"], 180);
+    assert_eq!(settings["category_overrides"]["Browsers"], 60);
+    sandbox.fail(&["policy", "category", "Browsers", "--days", "0"]);
+    sandbox.fail(&["policy", "package", "example", "--days", "3700"]);
+    let rules = sandbox.json(&["policy", "rules", "--json"]);
+    assert_eq!(rules["package_days"]["example"], 42);
+    sandbox.ok(&["policy", "package", "example", "--reset"]);
+    assert!(sandbox.json(&["policy", "rules", "--json"])["package_days"]["example"].is_null());
+}
+
+#[test]
+fn thumbnails_require_interactive_confirmation_and_a_known_path() {
+    let sandbox = Sandbox::new();
+    let folder = sandbox.home.join(".cache/thumbnails");
+    let relative = "large/0123456789abcdef0123456789abcdef.png";
+    let p = folder.join(relative);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(&p, b"\x89PNG\r\n\x1a\nexample").unwrap();
+    let root = folder.to_str().unwrap();
+    assert_eq!(
+        sandbox.json(&["thumbnails", root, "--json"])[0]["path"],
+        p.to_str().unwrap()
+    );
+    assert_eq!(
+        sandbox.json(&["thumbnails", root, relative, "--json"])["items"][0]["path"],
+        p.to_str().unwrap()
+    );
+    sandbox.fail(&["thumbnails", root, relative, "--apply"]);
+    sandbox.fail(&["thumbnails", root, "../other.png", "--apply"]);
+    assert!(p.exists() && !sandbox.data.join("Trash").exists());
+}

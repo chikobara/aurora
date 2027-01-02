@@ -511,6 +511,64 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable Ubuntu GitHub-hosted VM and a pseudo-terminal"]
+    fn vm_authorization_lifecycle() {
+        use std::{cell::Cell, io::IsTerminal};
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
+        );
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        assert!(std::io::stdin().is_terminal() && std::io::stderr().is_terminal());
+        let plan = sample_plan();
+        let calls = Cell::new(0);
+        let cancelled = execute_with(
+            &plan,
+            true,
+            |_| Ok(plan.clone()),
+            || true,
+            || true,
+            |method, _| {
+                calls.set(calls.get() + 1);
+                assert_eq!(method, Authorizer::Pkexec);
+                assert!(
+                    Command::new("/usr/bin/python3")
+                        .arg("tests/cancel-polkit.py")
+                        .status()?
+                        .success()
+                );
+                Ok(false)
+            },
+        );
+        assert!(cancelled.is_err());
+        assert_eq!(calls.get(), 1);
+        // Probe sudo on the runner only with fixed, side-effect-free commands.
+        // A nonzero child exit simulates an interrupted package transaction.
+        for (command, expected) in [("/usr/bin/true", true), ("/usr/bin/false", false)] {
+            let result = execute_with(
+                &plan,
+                true,
+                |_| Ok(plan.clone()),
+                || true,
+                || false,
+                |method, _| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(method, Authorizer::Sudo);
+                    Ok(Command::new("/usr/bin/sudo")
+                        .args(["-n", "--", command])
+                        .status()?
+                        .success())
+                },
+            );
+            assert_eq!(result.is_ok(), expected);
+            if let Err(e) = result {
+                assert!(e.to_string().contains("Refresh the inventory"));
+            }
+        }
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
     fn rejects_stale_or_expanded_locked_transactions() {
         let expected = validate_pairs(&["app".into(), "1:2.1-3".into()]).unwrap();
         assert!(verify_locked(&expected, "app\n", "app 1:2.1-3\n").is_ok());

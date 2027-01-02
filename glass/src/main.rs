@@ -40,6 +40,7 @@ struct Aurora {
     pending: Option<Receiver<Result<data::Scan, String>>>,
     error: Option<String>,
     began: f64,
+    entered: f64,
     detail: Option<usize>,
     reduced: bool,
     solid: bool,
@@ -64,6 +65,7 @@ impl Aurora {
             pending: None,
             error: None,
             began: 0.,
+            entered: -1.,
             detail: None,
             reduced: false,
             solid: false,
@@ -114,6 +116,7 @@ impl Aurora {
         if tab == 6 {
             self.policy = Default::default();
         }
+        self.entered = time;
         self.tab = tab;
         self.query.clear();
         self.orphans = false;
@@ -342,16 +345,20 @@ impl App for Aurora {
                 self.home(ui, x, width, h);
             }
         });
-        let area = rect(x, 116., width, h - 151.);
+        // Move the entire interactive region with its painted surface.
+        let progress = ((ctx.time - self.entered) / 0.26).clamp(0., 1.) as f32;
+        let offset = if !self.reduced && self.tab != 0 && progress < 1. {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            14. * (1. - progress).powi(3)
+        } else {
+            0.
+        };
+        let area = rect(x, 116. + offset, width, h - 151.);
         match self.tab {
             1..=3 => self.review(ctx, area),
             4 => self.files.show(ctx, area, self.demo),
             5 => self.activity.show(ctx, area, self.demo),
-            6 => {
-                if self.policy.show(ctx, area, self.demo) {
-                    self.start(ctx.time);
-                }
-            }
+            6 if self.policy.show(ctx, area, self.demo) => self.start(ctx.time),
             _ => {}
         }
     }
@@ -377,6 +384,9 @@ impl Aurora {
             "System checkup"
         };
         let partial = self.scan.as_ref().is_some_and(|s| !s.warnings.is_empty());
+        let suggested = self.scan.as_ref().map_or(0, |s| {
+            s.packages.packages.iter().filter(|p| p.suggested).count()
+        });
         label(
             ui,
             at,
@@ -445,6 +455,25 @@ impl Aurora {
                 }
             },
         );
+        if scanned && !busy && suggested > 0 {
+            ui.in_rect(
+                "suggestions",
+                Rect::from_min_size(at + vec2(180., 157.), vec2(220., 62.)),
+                |ui| {
+                    if ui
+                        .add(
+                            Button::new(&format!("Review {suggested} suggestions"))
+                                .large()
+                                .width(205.),
+                        )
+                        .clicked()
+                    {
+                        self.navigate(1, ui.ctx.time);
+                        self.suggested = true;
+                    }
+                },
+            );
+        }
         let gap = 16.;
         let cw = (width - gap * 2.) / 3.;
         for i in 0..3 {

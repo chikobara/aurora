@@ -28,6 +28,13 @@ jobs:
           cargo clippy --locked --all-targets "${features[@]}" -- -D warnings
           cargo test --locked "${features[@]}"
           TMPDIR=/dev/shm cargo test --locked --lib cleanup::
+      - name: Check Polkit cancellation and terminal fallback on a disposable runner
+        if: matrix.mode == 'core'
+        timeout-minutes: 3
+        run: |
+          sudo apt-get install -y pkexec polkitd
+          sudo systemctl start polkit
+          script -qec 'cargo test --locked --lib vm_authorization_lifecycle -- --ignored --nocapture' /dev/null
       - name: Navigate the GTK demo at two window sizes
         if: matrix.mode == 'desktop'
         run: dbus-run-session -- xvfb-run -a bash tests/desktop.sh

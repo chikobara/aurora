@@ -31,6 +31,13 @@ fn demo_scan() -> Scan {
             ..Default::default()
         });
     }
+    for p in &mut packages.packages {
+        if p.name == "firefox" {
+            p.last_seen = Some(packages.scanned_at.saturating_sub(114 * 86400));
+            p.suggested = true;
+            p.reason="Last observed 114 days ago. Your browser review period is 90 days. Check for activity outside the observation window.".into();
+        }
+    }
     let cache = CacheReport {
         entries: [
             (".cache/thumbnails", 420, "Regenerated image thumbnails"),

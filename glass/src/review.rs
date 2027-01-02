@@ -46,6 +46,8 @@ pub(crate) fn index(s: &data::Scan) -> [Vec<Entry>; 3] {
                     "Protected"
                 } else if p.orphan {
                     "Orphan"
+                } else if p.suggested {
+                    "Review"
                 } else if p.explicit {
                     "Explicit"
                 } else {
@@ -271,7 +273,15 @@ impl Aurora {
                                     },
                                 );
                             }
-                            ui.painter().icon(r.min + vec2(25., 31.), 21., icon, tint);
+                            let (symbol, color) = if row.orphan {
+                                (Icon::Layers, COLORS[2])
+                            } else if row.suggested {
+                                (Icon::Clock, MINT)
+                            } else {
+                                (icon, tint)
+                            };
+                            ui.painter()
+                                .icon(r.min + vec2(25., 31.), 21., symbol, color);
                             let display_name = if tab == 1 && self.actions.selected(&row.name) {
                                 format!("✓ {}", row.name)
                             } else {

@@ -385,17 +385,6 @@ impl Files {
         );
         region(ctx, "files-head", area, |ui| {
             label(ui, area.min, "Files", 35., Weight::Bold, WHITE, 180.);
-            if demo {
-                label(
-                    ui,
-                    area.min + vec2(94., 13.),
-                    "Demo",
-                    14.,
-                    Weight::Medium,
-                    FILE_TINT,
-                    70.,
-                );
-            }
             if page != 3 {
                 ui.in_rect(
                     "root",
@@ -686,7 +675,12 @@ impl Files {
         };
         title(
             ui,
-            &format!("{} similar pairs · {} images", r.pairs.len(), r.scanned),
+            &format!(
+                "{} similar {} · {} images",
+                r.pairs.len(),
+                if r.pairs.len() == 1 { "pair" } else { "pairs" },
+                r.scanned
+            ),
         );
         hint(
             ui,
@@ -840,6 +834,10 @@ impl Files {
             self.plan_trash(demo, purge);
         }
     }
+    #[cfg(test)]
+    pub(super) fn demo_state(&self) -> (usize, Option<bool>, usize) {
+        (self.ids.len(), self.demo_plan, self.entries.len())
+    }
     fn plan_view(&mut self, ui: &mut Ui, demo: bool, busy: bool) {
         let purge = self
             .trash_plan
@@ -912,7 +910,7 @@ impl Files {
                 ));
             }
         }
-        let height = (ui.available_height() - if purge { 111. } else { 58. }).max(60.);
+        let height = (ui.available_height() - if purge { 154. } else { 80. }).max(60.);
         ScrollArea::new()
             .id("plan-items")
             .height(height)
@@ -926,10 +924,6 @@ impl Files {
             hint(ui, "Type PURGE to confirm permanent deletion.");
             ui.add(TextEdit::new(&mut self.confirm).hint("PURGE").width(200.));
         }
-        if ui.add(Button::new("Cancel")).clicked() {
-            self.cancel();
-            return;
-        }
         let confirm = if moving {
             "Move to Trash"
         } else if purge {
@@ -937,7 +931,23 @@ impl Files {
         } else {
             "Restore selected"
         };
-        if ui.add(Button::new(confirm)).clicked() && !busy && (!purge || self.confirm == "PURGE") {
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            if ui.add(Button::new("Cancel")).clicked() {
+                self.cancel();
+                return;
+            }
+            ui.add_enabled(!busy && (!purge || self.confirm == "PURGE"), |ui| {
+                apply = ui
+                    .add(Button::new(confirm).tinted(if purge {
+                        Color::hex(0xb22f48)
+                    } else {
+                        Color::hex(0x1762ba)
+                    }))
+                    .clicked();
+            });
+        });
+        if apply {
             if demo && moving {
                 // A fixture cannot retain zero copies.
                 let valid = self.storage.as_ref().is_some_and(|r| {

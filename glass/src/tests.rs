@@ -61,6 +61,26 @@ fn render_demo() {
             for (j, sub) in ["copies", "photos", "trash"].iter().enumerate() {
                 click(&mut h, &mut a, 805. + 77. * j as f32, 140.);
                 capture(&mut h, &mut a, sub);
+                if j == 2 {
+                    click(&mut h, &mut a, 226., 389.);
+                    assert_eq!(a.files.demo_state(), (1, None, 1));
+                    capture(&mut h, &mut a, "selected");
+                    click(&mut h, &mut a, 155., 464.);
+                    capture(&mut h, &mut a, "restore");
+                    assert_eq!(a.files.demo_state(), (1, Some(false), 1));
+                    click(&mut h, &mut a, 124., 661.);
+                    assert_eq!(a.files.demo_state(), (1, None, 1));
+                    click(&mut h, &mut a, 158., 495.);
+                    capture(&mut h, &mut a, "purge");
+                    assert_eq!(a.files.demo_state(), (1, Some(true), 1));
+                    click(&mut h, &mut a, 254., 665.);
+                    assert_eq!(a.files.demo_state(), (1, Some(true), 1));
+                    click(&mut h, &mut a, 125., 665.);
+                    assert_eq!(a.files.demo_state(), (1, None, 1));
+                    click(&mut h, &mut a, 155., 456.);
+                    click(&mut h, &mut a, 245., 661.);
+                    assert_eq!(a.files.demo_state(), (0, None, 0));
+                }
             }
         }
     }
@@ -127,15 +147,18 @@ fn record_demo() {
         .spawn()
         .unwrap();
     let mut pipe = movie.stdin.take().unwrap();
-    for frame in 0..270 {
+    for frame in 0..390 {
         let input = match frame {
             22 => vec![Event::PointerMoved(vec2(151., 385.))],
             101 => vec![Event::PointerMoved(vec2(204., 586.))],
             145 => vec![Event::PointerMoved(vec2(901., 136.))],
             182 => vec![Event::PointerMoved(vec2(484., 51.))],
-            224 => vec![Event::PointerMoved(vec2(330., 51.))],
-            27 | 113 | 152 | 187 | 230 => vec![Event::PointerDown],
-            31 | 117 | 157 | 192 | 234 => vec![Event::PointerUp],
+            224 => vec![Event::PointerMoved(vec2(637., 51.))],
+            263 => vec![Event::PointerMoved(vec2(882., 140.))],
+            303 => vec![Event::PointerMoved(vec2(714., 51.))],
+            344 => vec![Event::PointerMoved(vec2(330., 51.))],
+            27 | 113 | 152 | 187 | 230 | 267 | 308 | 349 => vec![Event::PointerDown],
+            31 | 117 | 157 | 192 | 234 | 271 | 312 | 353 => vec![Event::PointerUp],
             _ => vec![],
         };
         h.step(&mut a, 1. / 30., &input);
