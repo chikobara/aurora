@@ -126,11 +126,7 @@ fn render_icon(size: i32) -> ksni::Icon {
             // StatusNotifierItem expects network-order ARGB, with straight alpha.
             data.push((count * 255 / 16) as u8);
             for channel in rgb {
-                data.push(if count == 0 {
-                    0
-                } else {
-                    (channel / count) as u8
-                });
+                data.push(channel.checked_div(count).unwrap_or(0) as u8);
             }
         }
     }
@@ -150,13 +146,11 @@ mod tests {
     fn icons_have_argb_layout_and_transparency() {
         for icon in ICONS.iter() {
             assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
-            assert_eq!(&icon.data[..4], &[0, 0, 0, 0]);
-            assert!(
-                icon.data
-                    .chunks_exact(4)
-                    .any(|p| p[0] == 255 && p[1..] == [0x71, 0xf2, 0xc4])
-            );
-            assert!(icon.data.chunks_exact(4).any(|p| p[0] > 0 && p[0] < 255));
+            let (pixels, remainder) = icon.data.as_chunks::<4>();
+            assert!(remainder.is_empty());
+            assert_eq!(pixels[0], [0, 0, 0, 0]);
+            assert!(pixels.contains(&[255, 0x71, 0xf2, 0xc4]));
+            assert!(pixels.iter().any(|p| p[0] > 0 && p[0] < 255));
         }
     }
 
