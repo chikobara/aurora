@@ -2,12 +2,8 @@
 use crate::Report;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension};
-use serde::Deserialize;
-use std::{
-    env, fs,
-    os::unix::fs::DirBuilderExt,
-    path::{Path, PathBuf},
-};
+use serde::{Deserialize, Serialize};
+use std::{env, fs, os::unix::fs::DirBuilderExt, path::PathBuf};
 
 pub(crate) fn directory(key: &str, default: &str) -> Result<PathBuf> {
     let base = env::var_os(key)
@@ -18,29 +14,31 @@ pub(crate) fn directory(key: &str, default: &str) -> Result<PathBuf> {
     Ok(base.join("aurora"))
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-struct Rules {
-    protect: Vec<String>,
-    category_days: std::collections::BTreeMap<String, std::num::NonZeroU32>,
-    package_days: std::collections::BTreeMap<String, std::num::NonZeroU32>,
-    ignore: Vec<String>,
-    snooze_until: std::collections::BTreeMap<String, u64>,
+pub struct Rules {
+    pub protect: Vec<String>,
+    pub category_days: std::collections::BTreeMap<String, std::num::NonZeroU32>,
+    pub package_days: std::collections::BTreeMap<String, std::num::NonZeroU32>,
+    pub ignore: Vec<String>,
+    pub snooze_until: std::collections::BTreeMap<String, u64>,
 }
 
 pub(crate) fn validate_rules(s: &str) -> Result<()> {
     toml::from_str::<Rules>(s)?;
     Ok(())
 }
-fn read_rules(path: &Path) -> Result<Rules> {
-    match fs::read_to_string(path) {
-        Ok(text) => {
-            Ok(toml::from_str(&text).with_context(|| format!("Review {}", path.display()))?)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Rules::default()),
-        Err(e) => Err(e.into()),
-    }
-}
+/// Default review periods in days. Libraries and system components are excluded.
+pub const CATEGORY_DEFAULTS: &[(&str, u64)] = &[
+    ("Browsers", 90),
+    ("Communication", 90),
+    ("General applications", 90),
+    ("Creative software", 120),
+    ("Gaming", 180),
+    ("Development tools", 180),
+    ("Command-line utilities", 180),
+    ("AI and machine learning", 180),
+];
 
 fn threshold(p: &crate::Package, rules: &Rules) -> Option<u64> {
     if p.protected || matches!(p.category.as_str(), "Libraries" | "System components") {
@@ -53,14 +51,10 @@ fn threshold(p: &crate::Package, rules: &Rules) -> Option<u64> {
     {
         return Some(u64::from(days.get()));
     }
-    match p.category.as_str() {
-        "Browsers" | "Communication" | "General applications" => Some(90),
-        "Creative software" => Some(120),
-        "Gaming" | "Development tools" | "Command-line utilities" | "AI and machine learning" => {
-            Some(180)
-        }
-        _ => None,
-    }
+    CATEGORY_DEFAULTS
+        .iter()
+        .find(|(category, _)| *category == p.category)
+        .map(|(_, days)| *days)
 }
 
 fn apply(report: &mut Report, rules: &Rules) {
@@ -74,7 +68,8 @@ fn apply(report: &mut Report, rules: &Rules) {
             .snooze_until
             .get(&p.name)
             .is_some_and(|t| *t > report.scanned_at);
-        if p.orphan && !p.protected && !ignored && !snoozed {
+        p.suggested = p.orphan && !p.protected && !ignored && !snoozed;
+        if p.suggested {
             p.reason
                 .push_str(" · Review dependency status separately from usage");
         }
@@ -85,6 +80,7 @@ fn apply(report: &mut Report, rules: &Rules) {
                         && !ignored
                         && !snoozed =>
                 {
+                    p.suggested = true;
                     let elapsed = report.scanned_at.saturating_sub(at) / 86400;
                     p.reason.push_str(&format!(" · Last observed {elapsed} days ago. Beyond {days}-day threshold, observation gaps prevent confirming inactivity"));
                 }
@@ -109,7 +105,7 @@ fn apply(report: &mut Report, rules: &Rules) {
 }
 
 pub fn live_scan() -> Result<Report> {
-    let rules = read_rules(&directory("XDG_CONFIG_HOME", ".config")?.join("rules.toml"))?;
+    let rules = crate::preferences::rules()?;
     let mut report = crate::packages::scan()?;
     crate::usage::enrich(&mut report)?;
     crate::history::enrich(&mut report)?;
@@ -184,10 +180,20 @@ mod tests {
             toml::from_str("[category_days]\nBrowsers=60\n[package_days]\ntest=100").unwrap();
         assert_eq!(threshold(&r.packages[0], &rules), Some(100));
         apply(&mut r, &rules);
+        assert!(!r.packages[0].suggested);
         assert!(r.packages[0].reason.contains("insufficient"));
         r.packages[0].last_seen = Some(100 * 86400);
         apply(&mut r, &rules);
         assert!(r.packages[0].reason.contains("observation gaps"));
+        assert!(r.packages[0].suggested);
+        for text in [
+            "ignore=['test']",
+            "protect=['test']",
+            "[snooze_until]\ntest=99999999",
+        ] {
+            apply(&mut r, &toml::from_str(text).unwrap());
+            assert!(!r.packages[0].suggested);
+        }
     }
     #[test]
     fn malformed_config_is_an_error() {

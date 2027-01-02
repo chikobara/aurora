@@ -11,11 +11,12 @@ BuildArch: %{_aurora_arch}
 Aurora command-line tools and per-user maintenance service.
 
 %package -n aurora-maintenance-gui
-Summary: Aurora GTK desktop application
+Summary: Aurora Glass desktop application
+Requires: vulkan-loader libxkbcommon libwayland-client libX11 libXcursor libXi libXrandr
 Requires: aurora-maintenance-core = %{version}-%{release}
 
 %description -n aurora-maintenance-gui
-Aurora GTK desktop application and desktop integration.
+Aurora Glass desktop application and desktop integration.
 
 %prep
 %build
@@ -25,11 +26,12 @@ cp -a %{_aurora_stage}/core/. %{buildroot}/
 cp -a %{_aurora_stage}/gui/. %{buildroot}/
 
 %files
+/etc/xdg/autostart/aurora-tracking.desktop
 /usr/bin/aurora
 /usr/bin/aurorad
 /usr/lib/systemd/user/aurorad.service
 
 %files -n aurora-maintenance-gui
-/usr/bin/aurora-gtk
+/usr/bin/aurora-glass
 /usr/share/applications/io.github.chikobara.Aurora.Desktop.desktop
 /usr/share/icons/hicolor/scalable/apps/io.github.chikobara.Aurora.Desktop.svg

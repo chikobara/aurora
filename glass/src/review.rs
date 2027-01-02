@@ -2,12 +2,16 @@ use super::*;
 use std::path::Path;
 
 pub(crate) struct Entry {
-    name: String,
+    pub(super) name: String,
     subtitle: String,
     evidence: String,
     bytes: u64,
     orphan: bool,
+    suggested: bool,
+    path: Option<std::path::PathBuf>,
     search: String,
+    last_seen: Option<u64>,
+    package_index: Option<usize>,
 }
 impl Entry {
     fn file(path: &Path, bytes: u64, reason: &str) -> Self {
@@ -24,6 +28,10 @@ impl Entry {
             evidence: reason.into(),
             bytes,
             orphan: false,
+            suggested: false,
+            path: Some(path.to_owned()),
+            last_seen: None,
+            package_index: None,
         }
     }
 }
@@ -32,7 +40,8 @@ pub(crate) fn index(s: &data::Scan) -> [Vec<Entry>; 3] {
         s.packages
             .packages
             .iter()
-            .map(|p| {
+            .enumerate()
+            .map(|(index, p)| {
                 let flag = if p.protected {
                     "Protected"
                 } else if p.orphan {
@@ -48,6 +57,10 @@ pub(crate) fn index(s: &data::Scan) -> [Vec<Entry>; 3] {
                     evidence: format!("{}\n\n{}", p.category, p.reason),
                     bytes: p.size,
                     orphan: p.orphan,
+                    suggested: p.suggested,
+                    path: None,
+                    last_seen: p.last_seen,
+                    package_index: Some(index),
                     search: format!("{} {}", p.name, p.source).to_lowercase(),
                 }
             })
@@ -68,7 +81,7 @@ pub(crate) fn index(s: &data::Scan) -> [Vec<Entry>; 3] {
     groups
 }
 
-fn note(ui: &mut Ui, body: &str, size: f32, color: Color) {
+pub(super) fn note(ui: &mut Ui, body: &str, size: f32, color: Color) {
     ui.styled_text(body, TextStyle::new(size).wrap(ui.available_width()), color);
 }
 
@@ -81,7 +94,7 @@ impl Aurora {
         let split = w * 0.594;
         let top = area.min.y;
         let left = area.min.x;
-        let busy = self.pending.is_some();
+        let busy = self.pending.is_some() || self.actions.busy();
         let list = &self.entries[tab - 1];
         let mut refresh = false;
         let mut reset = false;
@@ -134,12 +147,28 @@ impl Aurora {
             self.detail = None;
         }
         let needle = self.query.trim().to_lowercase();
-        let matches: Vec<_> = list
+        let mut matches: Vec<_> = list
             .iter()
             .enumerate()
-            .filter(|(_, r)| (!self.orphans || r.orphan) && r.search.contains(&needle))
+            .filter(|(_, r)| {
+                (!self.orphans || r.orphan)
+                    && (!self.suggested || r.suggested)
+                    && r.search.contains(&needle)
+            })
             .map(|(i, _)| i)
             .collect();
+        if tab == 1 && !self.actions.by_inactivity {
+            matches.sort_by_key(|&i| (std::cmp::Reverse(list[i].bytes), &list[i].name));
+        }
+        if tab == 1 && self.actions.by_inactivity {
+            matches.sort_by_key(|&i| {
+                (
+                    list[i].last_seen.is_none(),
+                    list[i].last_seen,
+                    std::cmp::Reverse(list[i].bytes),
+                )
+            });
+        }
         let rects = [
             rect(left, top + 68., split - 8., area.height() - 68.),
             rect(
@@ -163,8 +192,8 @@ impl Aurora {
                         "{} results   ·   {}   ·   {}",
                         matches.len(),
                         human(total),
-                        if tab == 1 && !self.orphans {
-                            "Orphans first"
+                        if tab == 1 && self.actions.by_inactivity {
+                            "Oldest observed first"
                         } else {
                             "Largest first"
                         }
@@ -174,6 +203,30 @@ impl Aurora {
                     SOFT,
                     header.width(),
                 );
+                if tab == 1 {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(Button::new("Suggested").selected(self.suggested))
+                            .clicked()
+                        {
+                            self.suggested = !self.suggested;
+                            self.detail = None;
+                            reset = true;
+                        }
+                        if ui
+                            .button(if self.actions.by_inactivity {
+                                "Sort by size"
+                            } else {
+                                "Sort by last observed"
+                            })
+                            .clicked()
+                        {
+                            self.actions.by_inactivity = !self.actions.by_inactivity;
+                            self.detail = None;
+                            reset = true;
+                        }
+                    });
+                }
                 if reset {
                     rust_glass::widgets::scroll::set_scroll_offset(ui, "items", vec2(0., 0.));
                 }
@@ -219,10 +272,15 @@ impl Aurora {
                                 );
                             }
                             ui.painter().icon(r.min + vec2(25., 31.), 21., icon, tint);
+                            let display_name = if tab == 1 && self.actions.selected(&row.name) {
+                                format!("✓ {}", row.name)
+                            } else {
+                                row.name.clone()
+                            };
                             label(
                                 ui,
                                 r.min + vec2(48., 9.),
-                                &row.name,
+                                &display_name,
                                 16.,
                                 Weight::Semibold,
                                 WHITE,
@@ -258,6 +316,10 @@ impl Aurora {
                         .height(rects[1].height() - 52.)
                         .show(ui, |ui| {
                             ui.spacing = 10.;
+                            self.actions.status(ui);
+                            if tab == 1 {
+                                self.actions.summary(ui, self.demo);
+                            }
                             if let Some(error) = &self.error {
                                 note(ui, error, 14., Color::ORANGE);
                             }
@@ -272,6 +334,20 @@ impl Aurora {
                             }
                             if let Some(row) = chosen.and_then(|i| list.get(i)) {
                                 evidence(ui, row, tab, icon, tint);
+                                if tab == 2
+                                    && self.pending.is_none()
+                                    && let Some(path) = row.path.as_deref()
+                                {
+                                    refresh |= self.cache_actions.show(ui, self.demo, path);
+                                }
+                                if tab == 1
+                                    && self.pending.is_none()
+                                    && let Some(p) = self.scan.as_ref().and_then(|s| {
+                                        row.package_index.and_then(|i| s.packages.packages.get(i))
+                                    })
+                                {
+                                    self.actions.package(ui, p, self.demo);
+                                }
                             }
                         });
                 });

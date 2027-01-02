@@ -343,3 +343,135 @@ mod tests {
         assert_eq!(report.warnings.len(), 1);
     }
 }
+
+// Cleanup is deliberately limited to standard freedesktop thumbnail files.
+// Package and shader caches can contain locks, indexes and live application data.
+pub(crate) fn thumbnail_path(path: &Path, home: &Path) -> bool {
+    if !path.is_absolute() || !path.starts_with(home) {
+        return false;
+    }
+    let mut bases = vec![home.join(".cache")];
+    if let Some(base) = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+        && base.is_absolute()
+        && base.starts_with(home)
+        && !base
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        bases.push(base);
+    }
+    bases.iter().any(|base| {
+        let Ok(relative) = path.strip_prefix(base.join("thumbnails")) else {
+            return false;
+        };
+        let mut parts = relative.components();
+        let (Some(Component::Normal(size)), Some(Component::Normal(name)), None) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if !["normal", "large", "x-large", "xx-large"]
+            .iter()
+            .any(|s| size == *s)
+        {
+            return false;
+        }
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let Some(hash) = name.strip_suffix(".png") else {
+            return false;
+        };
+        hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Thumbnail {
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+/// Enumerate only conventional thumbnail names in the selected user cache.
+/// The cleanup planner separately validates ownership, identity and PNG headers.
+pub fn cleanup_thumbnails(root: &Path) -> Result<Vec<Thumbnail>> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .context("HOME is unset")?
+        .canonicalize()?;
+    let base = root.parent().context("missing cache parent")?;
+    if root.file_name() != Some(OsStr::new("thumbnails"))
+        || !root.starts_with(&home)
+        || (base != home.join(".cache")
+            && std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .as_deref()
+                != Some(base))
+        || root
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        bail!("only the user's standard thumbnail cache can be cleaned");
+    }
+    let mut out = vec![];
+    let mut visited = 0usize;
+    for size in ["normal", "large", "x-large", "xx-large"] {
+        let dir_path = root.join(size);
+        let dir = match open_dir(&dir_path) {
+            Ok(d) => d,
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.context("open thumbnail directory without following links")),
+        };
+        let dir_meta = File::from(dir.try_clone()?).metadata()?;
+        if dir_meta.uid() != unsafe { libc::geteuid() } {
+            bail!("thumbnail directory is not owned by the user");
+        }
+        for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                bail!("thumbnail review exceeded the 100,000 entry limit");
+            }
+            let entry = entry?;
+            let name = entry.file_name();
+            let path = dir_path.join(&name);
+            if !thumbnail_path(&path, &home) {
+                continue;
+            }
+            let Ok(fd) = open_at(&dir, &name, libc::O_RDONLY | libc::O_NONBLOCK) else {
+                continue;
+            };
+            let mut f = File::from(fd);
+            let meta = f.metadata()?;
+            if !meta.is_file()
+                || meta.uid() != unsafe { libc::geteuid() }
+                || meta.nlink() != 1
+                || meta.mode() & 0o022 != 0
+                || meta.len() > 64 * 1024 * 1024
+            {
+                continue;
+            }
+            use std::io::Read;
+            let mut magic = [0; 8];
+            if f.read_exact(&mut magic).is_err() || magic != *b"\x89PNG\r\n\x1a\n" {
+                continue;
+            }
+            out.push(Thumbnail {
+                path,
+                bytes: meta.len(),
+            });
+            if out.len() >= 1000 {
+                break;
+            }
+        }
+        if out.len() >= 1000 {
+            break;
+        }
+    }
+    out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.path.cmp(&b.path)));
+    Ok(out)
+}

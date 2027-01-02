@@ -27,6 +27,7 @@ jobs:
           cargo build --bins --locked "${features[@]}"
           cargo clippy --locked --all-targets "${features[@]}" -- -D warnings
           cargo test --locked "${features[@]}"
+          TMPDIR=/dev/shm cargo test --locked --lib cleanup::
       - name: Navigate the GTK demo at two window sizes
         if: matrix.mode == 'desktop'
         run: dbus-run-session -- xvfb-run -a bash tests/desktop.sh

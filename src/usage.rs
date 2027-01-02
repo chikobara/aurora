@@ -35,10 +35,21 @@ fn is_service(cgroup: &str) -> bool {
         })
     })
 }
+fn owned_by_user(status: &str, uid: u32) -> bool {
+    status
+        .lines()
+        .find_map(|line| {
+            let fields = line.strip_prefix("Uid:")?;
+            let mut ids = fields.split_whitespace();
+            Some(ids.next()?.parse::<u32>().ok()? == uid && ids.next()?.parse::<u32>().ok()? == uid)
+        })
+        .unwrap_or(false)
+}
 fn current_executables() -> Result<[BTreeSet<OsString>; 2]> {
-    let uid = fs::metadata("/proc/self")
-        .context("Cannot identify current user")?
-        .uid();
+    let uid = unsafe { libc::getuid() };
+    if uid != unsafe { libc::geteuid() } {
+        bail!("Process observation requires matching real and effective user IDs");
+    }
     let mut paths: [BTreeSet<OsString>; 2] = Default::default();
     for entry in fs::read_dir("/proc")
         .context("Cannot read process list")?
@@ -50,6 +61,9 @@ fn current_executables() -> Result<[BTreeSet<OsString>; 2]> {
         }
         let path = entry.path();
         if !fs::metadata(&path).is_ok_and(|m| m.uid() == uid) {
+            continue;
+        }
+        if !fs::read_to_string(path.join("status")).is_ok_and(|s| owned_by_user(&s, uid)) {
             continue;
         }
         if let Ok(exe) = fs::read_link(path.join("exe")) {
@@ -69,33 +83,64 @@ fn valid_package_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"@._+-".contains(&b))
 }
 
+// Keep legacy Pacman keys unchanged. Other backends have a source prefix so
+// equal package names from different databases cannot share observations.
+fn owner_key(source: &str, name: &str) -> String {
+    if source == "pacman" {
+        name.to_owned()
+    } else {
+        format!("{source}:{name}")
+    }
+}
+
 fn owners(paths: &BTreeSet<OsString>) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
-    let paths: Vec<_> = paths.iter().collect();
-    for batch in paths.chunks(128) {
-        let out = Command::new("/usr/bin/pacman")
-            .args(["-Qqo", "--"])
-            .args(batch.iter().copied())
-            .env("LC_ALL", "C")
-            .output()
-            .context("Cannot run Pacman ownership query")?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            // Pacman returns the number of unowned files, including mixed batches.
-            let unowned_only = out.status.code().is_some()
-                && !err.trim().is_empty()
-                && err
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .all(|l| l.starts_with("error: No package owns "));
-            if !unowned_only {
-                bail!("Pacman ownership query failed ({})", out.status);
+    if Path::new("/var/lib/pacman/local").is_dir() {
+        let paths: Vec<_> = paths.iter().collect();
+        for batch in paths.chunks(128) {
+            let out = Command::new("/usr/bin/pacman")
+                .args(["-Qqo", "--"])
+                .args(batch.iter().copied())
+                .env("LC_ALL", "C")
+                .output()
+                .context("Cannot run Pacman ownership query")?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let unowned_only = out.status.code().is_some()
+                    && !err.trim().is_empty()
+                    && err
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .all(|l| l.starts_with("error: No package owns "));
+                if !unowned_only {
+                    bail!("Pacman ownership query failed ({})", out.status);
+                }
+            }
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if valid_package_name(line.trim()) {
+                    names.insert(line.trim().to_owned());
+                }
             }
         }
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let name = line.trim();
-            if valid_package_name(name) {
-                names.insert(name.to_owned());
+    }
+    let paths: Vec<_> = paths.iter().map(PathBuf::from).collect();
+    let dpkg = if Path::new("/var/lib/dpkg/status").is_file() {
+        crate::commands::dpkg_owners(&paths)
+    } else {
+        Default::default()
+    };
+    for owner in dpkg.values() {
+        names.insert(owner_key(owner.source, &owner.name));
+    }
+    if Path::new("/usr/lib/sysimage/rpm").exists() || Path::new("/var/lib/rpm").exists() {
+        for path in paths {
+            if dpkg.contains_key(&path) {
+                continue;
+            }
+            if let Some(owner) = crate::commands::owner_for(&path)
+                && owner.source != "pacman"
+            {
+                names.insert(owner_key(owner.source, &owner.name));
             }
         }
     }
@@ -194,16 +239,70 @@ fn read_seen(path: &Path) -> Result<HashMap<String, u64>> {
 
 fn apply_seen(report: &mut crate::Report, seen: &HashMap<String, u64>) {
     for package in &mut report.packages {
-        if package.source != "pacman" {
+        if !matches!(package.source.as_str(), "pacman" | "dpkg" | "dnf") {
             continue;
         }
-        if let Some(&at) = seen.get(&package.name) {
+        if let Some(&at) = seen.get(&owner_key(&package.source, &package.name)) {
             package.last_seen = Some(at);
-            package.reason.push_str(
-                "; executable observed in an opt-in process snapshot; launch source unknown",
-            );
+            package
+                .reason
+                .push_str("; executable observed locally; launch source may be unknown");
         }
     }
+}
+
+/// Record an explicit successful spawn. Only package identity and time are stored.
+fn record_launch(conn: &mut Connection, key: &str, at: u64) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO package_seen VALUES (?1,?2)
+        ON CONFLICT(package) DO UPDATE SET last_seen=MAX(last_seen,excluded.last_seen)",
+        params![key, at],
+    )?;
+    tx.execute(
+        "INSERT INTO sources VALUES (?1,'explicit',?2)
+        ON CONFLICT(package,kind) DO UPDATE SET last_seen=MAX(last_seen,excluded.last_seen)",
+        params![key, at],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Launch a command explicitly and record package evidence after a successful spawn.
+/// Arguments and paths are never written to the observation database.
+pub fn launch(
+    command: &std::ffi::OsStr,
+    args: &[OsString],
+) -> Result<(std::process::Child, Result<bool>)> {
+    if unsafe { libc::getuid() != libc::geteuid() || libc::getgid() != libc::getegid() } {
+        bail!("Launch observation requires matching real and effective credentials");
+    }
+    let path = crate::commands::resolve(command)?;
+    use std::os::unix::fs::PermissionsExt;
+    if fs::metadata(&path)?.permissions().mode() & 0o6000 != 0 {
+        bail!("Launch observation does not support set-ID executables");
+    }
+    let child = Command::new(&path)
+        .args(args)
+        .spawn()
+        .context("Could not launch executable")?;
+    let recorded = (|| {
+        let Some(owner) = crate::commands::owner_for(&path).or_else(|| {
+            path.canonicalize()
+                .ok()
+                .and_then(|p| crate::commands::owner_for(&p))
+        }) else {
+            return Ok(false);
+        };
+        let mut conn = open_writer(&database_path()?)?;
+        record_launch(
+            &mut conn,
+            &owner_key(owner.source, &owner.name),
+            timestamp()?,
+        )?;
+        Ok(true)
+    })();
+    Ok((child, recorded))
 }
 
 /// Read existing observations without creating a database or sampling processes.
@@ -219,9 +318,20 @@ pub fn enrich(report: &mut crate::Report) -> Result<()> {
             let services = query
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            let mut query =
+                db.prepare("SELECT package,last_seen FROM sources WHERE kind='explicit'")?;
+            let launches = query
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
             for p in &mut report.packages {
-                if p.source == "pacman"
-                    && let Some(at) = services.get(&p.name)
+                if matches!(p.source.as_str(), "pacman" | "dpkg" | "dnf")
+                    && let Some(at) = launches.get(&owner_key(&p.source, &p.name))
+                {
+                    p.reason
+                        .push_str(&format!(" · Explicit launch recorded at {at}"));
+                }
+                if matches!(p.source.as_str(), "pacman" | "dpkg" | "dnf")
+                    && let Some(at) = services.get(&owner_key(&p.source, &p.name))
                 {
                     p.reason.push_str(&format!(" · Background service observed at {at}. Removing it may interrupt automation"));
                 }
@@ -296,7 +406,11 @@ mod tests {
         apply_seen(&mut report, &HashMap::from([("firefox".into(), 42)]));
         assert_eq!(report.packages[0].last_seen, Some(42));
         assert_eq!(report.packages[1].last_seen, None);
-        assert!(report.packages[0].reason.contains("launch source unknown"));
+        assert!(
+            report.packages[0]
+                .reason
+                .contains("launch source may be unknown")
+        );
     }
     #[test]
     fn separates_daemon_context_from_uncertain_launches() {
@@ -307,9 +421,64 @@ mod tests {
         ));
     }
     #[test]
+    fn excludes_other_or_privileged_user_processes() {
+        assert!(owned_by_user(
+            "Name: test\nUid:\t1000\t1000\t1000\t1000",
+            1000
+        ));
+        assert!(!owned_by_user("Uid:\t1000\t0\t0\t0", 1000));
+        assert!(!owned_by_user("Uid:\t1001\t1001\t1001\t1001", 1000));
+        assert!(!owned_by_user("Name: missing", 1000));
+    }
+    #[test]
     fn package_names_reject_paths() {
         assert!(valid_package_name("lib32-foo"));
         assert!(!valid_package_name("/usr/bin/foo"));
         assert!(!valid_package_name(""));
+    }
+
+    #[test]
+    fn explicit_launch_persists_only_identity_time_and_classification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = open_writer(&tmp.path().join("aurora/usage.sqlite3")).unwrap();
+        let key = owner_key("dpkg", "example:amd64");
+        record_launch(&mut db, &key, 123).unwrap();
+        record_launch(&mut db, &key, 100).unwrap();
+        let row: (String, String, u64) = db
+            .query_row("SELECT package,kind,last_seen FROM sources", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("dpkg:example:amd64".into(), "explicit".into(), 123));
+        let samples: u64 = db
+            .query_row("SELECT COUNT(*) FROM coverage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(samples, 0);
+        assert_ne!(owner_key("pacman", "example"), owner_key("dpkg", "example"));
+        assert_ne!(owner_key("dnf", "example"), owner_key("dpkg", "example"));
+    }
+
+    #[test]
+    fn cross_distribution_evidence_does_not_cross_sources() {
+        let mut report = crate::Report::default();
+        for source in ["pacman", "dpkg", "dnf", "flatpak"] {
+            report.packages.push(crate::Package {
+                name: "example".into(),
+                source: source.into(),
+                ..Default::default()
+            });
+        }
+        apply_seen(
+            &mut report,
+            &HashMap::from([(owner_key("dpkg", "example"), 42)]),
+        );
+        assert_eq!(
+            report
+                .packages
+                .iter()
+                .map(|p| p.last_seen)
+                .collect::<Vec<_>>(),
+            vec![None, Some(42), None, None]
+        );
     }
 }

@@ -6,6 +6,9 @@ pub struct Package {
     pub size: u64,
     pub source: String,
     pub orphan: bool,
+    /// Deserves manual review under the current policy. Never an authorization.
+    #[serde(default)]
+    pub suggested: bool,
     pub explicit: bool,
     pub protected: bool,
     pub last_seen: Option<u64>,

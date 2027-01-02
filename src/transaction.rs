@@ -198,11 +198,35 @@ pub fn helper_installed() -> bool {
             })
         })
 }
-/// Called only after an interactive confirmation. No elevation for a stale selection.
-pub fn execute(plan: &Plan, allow_terminal_fallback: bool) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Authorizer {
+    Pkexec,
+    Sudo,
+}
+
+fn authorizer(pkexec_available: bool, terminal_fallback: bool) -> Result<Authorizer> {
+    if pkexec_available {
+        Ok(Authorizer::Pkexec)
+    } else if terminal_fallback {
+        Ok(Authorizer::Sudo)
+    } else {
+        bail!("Polkit is unavailable. Use the interactive terminal instead")
+    }
+}
+
+// Dependencies are supplied separately so tests can exercise every outcome
+// without spawning a privileged process or reading the live package database.
+fn execute_with(
+    plan: &Plan,
+    terminal_fallback: bool,
+    recheck: impl FnOnce(&[String]) -> Result<Plan>,
+    installed: impl FnOnce() -> bool,
+    pkexec_available: impl FnOnce() -> bool,
+    launch: impl FnOnce(Authorizer, &[Target]) -> Result<bool>,
+) -> Result<()> {
     ensure!(!plan.selected.is_empty(), "No safe targets");
     let names: Vec<_> = plan.selected.iter().map(|p| p.name.clone()).collect();
-    let fresh = preview(&names)?;
+    let fresh = recheck(&names)?;
     ensure!(
         fresh.selected == plan.selected
             && fresh.optional == plan.optional
@@ -210,28 +234,49 @@ pub fn execute(plan: &Plan, allow_terminal_fallback: bool) -> Result<()> {
         "Selection, rules or dependencies changed. Review again"
     );
     ensure!(
-        helper_installed(),
+        installed(),
         "Install the matching Arch Core package to authorize changes"
     );
-    let mut cmd = if Path::new("/usr/bin/pkexec").exists() {
-        Command::new("/usr/bin/pkexec")
-    } else if allow_terminal_fallback {
-        let mut sudo = Command::new("/usr/bin/sudo");
-        sudo.arg("--");
-        sudo
-    } else {
-        bail!("Polkit is unavailable. Use the interactive terminal instead")
-    };
-    cmd.arg(HELPER);
-    for p in &fresh.selected {
-        cmd.arg(&p.name).arg(&p.version);
-    }
-    let status = cmd.status()?;
+    let method = authorizer(pkexec_available(), terminal_fallback)?;
+    // Never retry with another authorizer after a cancellation or failure.
+    let success = launch(method, &fresh.selected).context(
+        "Authorization or transaction could not be completed. Refresh the inventory before retrying",
+    )?;
     ensure!(
-        status.success(),
+        success,
         "Authorization cancelled or transaction failed. Refresh the inventory before retrying"
     );
     Ok(())
+}
+
+/// Called only after an interactive confirmation. No elevation for a stale selection.
+pub fn execute(plan: &Plan, allow_terminal_fallback: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    let terminal_fallback = allow_terminal_fallback
+        && std::io::stdin().is_terminal()
+        && std::io::stderr().is_terminal();
+    execute_with(
+        plan,
+        terminal_fallback,
+        preview,
+        helper_installed,
+        || Path::new("/usr/bin/pkexec").exists(),
+        |method, targets| {
+            let mut cmd = match method {
+                Authorizer::Pkexec => Command::new("/usr/bin/pkexec"),
+                Authorizer::Sudo => {
+                    let mut cmd = Command::new("/usr/bin/sudo");
+                    cmd.arg("--");
+                    cmd
+                }
+            };
+            cmd.arg(HELPER);
+            for p in targets {
+                cmd.arg(&p.name).arg(&p.version);
+            }
+            Ok(cmd.status()?.success())
+        },
+    )
 }
 
 /// Restricted root entry point. Accepts only a bounded list of name/version
@@ -350,6 +395,121 @@ fn validate_pairs(args: &[String]) -> Result<Versions> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sample_plan() -> Plan {
+        Plan {
+            selected: vec![Target {
+                name: "example".into(),
+                version: "1.2-1".into(),
+                size: 42,
+                evidence: "Explicit selection".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn authorization_precedence_and_terminal_only_fallback() {
+        assert_eq!(authorizer(true, true).unwrap(), Authorizer::Pkexec);
+        assert_eq!(authorizer(true, false).unwrap(), Authorizer::Pkexec);
+        assert_eq!(authorizer(false, true).unwrap(), Authorizer::Sudo);
+        assert!(authorizer(false, false).is_err());
+    }
+
+    #[test]
+    fn cancelled_or_failed_authorization_is_never_retried() {
+        use std::cell::Cell;
+        for launch_error in [false, true] {
+            let calls = Cell::new(0);
+            let plan = sample_plan();
+            let result = execute_with(
+                &plan,
+                true,
+                |_| Ok(plan.clone()),
+                || true,
+                || true,
+                |method, targets| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(method, Authorizer::Pkexec);
+                    assert_eq!(targets, plan.selected);
+                    if launch_error {
+                        bail!("process failed")
+                    }
+                    Ok(false)
+                },
+            );
+            let message = format!("{:#}", result.unwrap_err());
+            assert!(message.contains("Refresh the inventory before retrying"));
+            assert_eq!(calls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn stale_or_unavailable_preview_cannot_launch_authorization() {
+        use std::cell::Cell;
+        let plan = sample_plan();
+        for change in 0..4 {
+            let calls = Cell::new(0);
+            let result = execute_with(
+                &plan,
+                true,
+                |_| {
+                    let mut fresh = plan.clone();
+                    match change {
+                        0 => fresh.selected[0].version = "2".into(),
+                        1 => fresh.excluded.push("example: protected".into()),
+                        2 => fresh.optional.push(fresh.selected[0].clone()),
+                        _ => bail!("inventory unavailable"),
+                    }
+                    Ok(fresh)
+                },
+                || {
+                    calls.set(calls.get() + 1);
+                    true
+                },
+                || true,
+                |_, _| {
+                    calls.set(calls.get() + 1);
+                    Ok(true)
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(calls.get(), 0);
+        }
+    }
+
+    #[test]
+    fn missing_helper_or_graphical_authorizer_cannot_launch_sudo() {
+        let plan = sample_plan();
+        for installed in [false, true] {
+            let result = execute_with(
+                &plan,
+                false,
+                |_| Ok(plan.clone()),
+                || installed,
+                || false,
+                |_, _| panic!("must not launch"),
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn terminal_fallback_runs_once_when_pkexec_is_absent() {
+        let plan = sample_plan();
+        execute_with(
+            &plan,
+            true,
+            |_| Ok(plan.clone()),
+            || true,
+            || false,
+            |method, _| {
+                assert_eq!(method, Authorizer::Sudo);
+                Ok(true)
+            },
+        )
+        .unwrap();
+    }
+
     #[test]
     fn rejects_stale_or_expanded_locked_transactions() {
         let expected = validate_pairs(&["app".into(), "1:2.1-3".into()]).unwrap();

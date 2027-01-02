@@ -80,9 +80,87 @@ fn edit(path: &Path, op: impl FnOnce(&mut DocumentMut) -> Result<()>) -> Result<
     dir.sync_all()?;
     Ok(())
 }
+fn replace_value(doc: &mut DocumentMut, key: &str, new: Item) {
+    if let Some(old) = doc.get_mut(key) {
+        let decor = old.as_value().map(|v| v.decor().clone());
+        *old = new;
+        if let (Some(decor), Some(value)) = (decor, old.as_value_mut()) {
+            *value.decor_mut() = decor;
+        }
+    } else {
+        doc.insert(key, new);
+    }
+}
 pub fn set_tracking(enabled: bool) -> Result<()> {
     edit(&config()?.join("config.toml"), |doc| {
-        doc["tracking"] = value(enabled);
+        replace_value(doc, "tracking", value(enabled));
+        Ok(())
+    })
+}
+/// Save sampling and retention together, preserving other settings and comments.
+pub fn set_tracking_settings(enabled: bool, interval: u64, retention: u64) -> Result<()> {
+    edit(&config()?.join("config.toml"), |doc| {
+        replace_value(doc, "tracking", value(enabled));
+        replace_value(doc, "interval_seconds", value(i64::try_from(interval)?));
+        replace_value(doc, "retention_days", value(i64::try_from(retention)?));
+        Ok(())
+    })
+}
+
+/// Read the same rules used by the scanner without changing the file.
+pub fn rules() -> Result<crate::state::Rules> {
+    let path = config()?.join("rules.toml");
+    let text = read(&path)?;
+    toml::from_str(&text).with_context(|| format!("Review {}", path.display()))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ThresholdKind {
+    Category,
+    Package,
+}
+
+/// Set or remove one threshold override. Removal restores the applicable default.
+pub fn set_threshold(kind: ThresholdKind, name: &str, days: Option<u64>) -> Result<()> {
+    if name.is_empty() || name.len() > 512 || name.chars().any(char::is_control) {
+        bail!("Invalid threshold name")
+    }
+    if days.is_some_and(|d| !(1..=3650).contains(&d)) {
+        bail!("Choose a threshold within 1–3650 days")
+    }
+    if days.is_some()
+        && matches!(kind, ThresholdKind::Category)
+        && !crate::state::CATEGORY_DEFAULTS
+            .iter()
+            .any(|(category, _)| *category == name)
+    {
+        bail!("Choose a supported application category")
+    }
+    edit(&config()?.join("rules.toml"), |doc| {
+        let key = match kind {
+            ThresholdKind::Category => "category_days",
+            ThresholdKind::Package => "package_days",
+        };
+        if let Some(days) = days {
+            let table = doc
+                .entry(key)
+                .or_insert(Item::Table(toml_edit::Table::new()))
+                .as_table_like_mut()
+                .context("Invalid threshold table")?;
+            if let Some(old) = table.get_mut(name) {
+                let decor = old.as_value().map(|v| v.decor().clone());
+                *old = value(days as i64);
+                if let (Some(decor), Some(v)) = (decor, old.as_value_mut()) {
+                    *v.decor_mut() = decor;
+                }
+            } else {
+                table.insert(name, value(days as i64));
+            }
+        } else if let Some(item) = doc.get_mut(key) {
+            item.as_table_like_mut()
+                .context("Invalid threshold table")?
+                .remove(name);
+        }
         Ok(())
     })
 }
@@ -176,6 +254,25 @@ mod tests {
         ] {
             assert!(parse(bad).is_err());
         }
+    }
+    #[test]
+    fn updating_settings_preserves_inline_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::write(
+            &path,
+            "tracking = false # consent\ninterval_seconds = 60 # sample\nretention_days = 365\n",
+        )
+        .unwrap();
+        edit(&path, |doc| {
+            replace_value(doc, "tracking", value(true));
+            replace_value(doc, "interval_seconds", value(120));
+            Ok(())
+        })
+        .unwrap();
+        let contents = read(&path).unwrap();
+        assert!(contents.contains("# consent") && contents.contains("# sample"));
+        assert_eq!(parse(&contents).unwrap().interval_seconds, 120);
     }
     #[test]
     fn changing_a_rule_preserves_unrelated_preferences() {

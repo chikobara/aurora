@@ -36,16 +36,16 @@ jobs:
           case "$DISTRO" in
             arch)
               pacman -Syu --noconfirm
-              pacman -S --needed --noconfirm git curl ca-certificates pkgconf gtk4 sqlite fakeroot util-linux
+              pacman -S --needed --noconfirm git curl ca-certificates pkgconf python sqlite fakeroot util-linux
               useradd --create-home builder
               ;;
             debian|ubuntu)
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
-              apt-get install -y --no-install-recommends build-essential pkg-config libgtk-4-dev libsqlite3-dev dpkg-dev git curl ca-certificates
+              apt-get install -y --no-install-recommends build-essential pkg-config python3 libsqlite3-dev dpkg-dev git curl ca-certificates
               ;;
             fedora)
-              dnf install -y gcc gcc-c++ make pkgconf-pkg-config gtk4-devel sqlite-devel rpm-build git curl-minimal ca-certificates
+              dnf install -y gcc gcc-c++ make pkgconf-pkg-config python3 sqlite-devel rpm-build git curl-minimal ca-certificates
               ;;
           esac
       - uses: actions/checkout@v6
@@ -58,7 +58,9 @@ jobs:
           sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.91.1
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Build on the target distribution
-        run: cargo build --locked --bins --features gui
+        run: |
+          cargo build --locked --bins
+          cargo build --locked --manifest-path glass/Cargo.toml --target-dir target
       - name: Build both package revisions
         env:
           DISTRO: ${{ matrix.distro }}
@@ -106,11 +108,14 @@ jobs:
           test -x /usr/bin/aurora
           test -x /usr/bin/aurorad
           test -f /usr/lib/systemd/user/aurorad.service
-          test ! -e /usr/bin/aurora-gtk
+          test ! -e /usr/bin/aurora-glass
           export XDG_CONFIG_HOME="$(mktemp -d)"
           mkdir -p "$XDG_CONFIG_HOME/aurora"
           echo 'protect = ["example"]' > "$XDG_CONFIG_HOME/aurora/rules.toml"
           aurora --version
+          test -f /etc/xdg/autostart/aurora-tracking.desktop
+          aurorad --if-enabled
+          python3 tests/providers.py
           aurora scan --demo >/dev/null
           case "$FORMAT" in
             arch) pacman -U --noconfirm "${gui1[@]}"; pacman -U --noconfirm "${core2[@]}" "${gui2[@]}" ;;
@@ -145,10 +150,11 @@ jobs:
               ;;
           esac
           grep -Fx 'protect = ["example"]' "$XDG_CONFIG_HOME/aurora/rules.toml"
-          test -x /usr/bin/aurora-gtk
+          grep -Fx Exec=aurora-glass /usr/share/applications/io.github.chikobara.Aurora.Desktop.desktop
+          test -x /usr/bin/aurora-glass
           test -f /usr/share/applications/io.github.chikobara.Aurora.Desktop.desktop
           test -f /usr/share/icons/hicolor/scalable/apps/io.github.chikobara.Aurora.Desktop.svg
-          if ldd /usr/bin/aurora-gtk | grep -q 'not found'; then
+          if ldd /usr/bin/aurora-glass | grep -q 'not found'; then
             echo 'Missing GUI library' >&2
             exit 1
           fi
@@ -159,4 +165,4 @@ jobs:
           esac
           grep -Fx 'protect = ["example"]' "$XDG_CONFIG_HOME/aurora/rules.toml"
           test ! -e /usr/bin/aurora
-          test ! -e /usr/bin/aurora-gtk
+          test ! -e /usr/bin/aurora-glass

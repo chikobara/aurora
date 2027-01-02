@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Aurora usage service
+Comment=Resume opted-in package usage tracking or history sync
+TryExec=/usr/bin/aurorad
+Exec=/usr/bin/aurorad --if-enabled
+Terminal=false
+NoDisplay=true

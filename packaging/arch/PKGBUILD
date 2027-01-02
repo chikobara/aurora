@@ -16,7 +16,7 @@ package_aurora-maintenance-core() {
 }
 
 package_aurora-maintenance-gui() {
-    pkgdesc='Aurora GTK desktop application'
-    depends=("aurora-maintenance-core=${pkgver}-${pkgrel}" 'gtk4')
+    pkgdesc='Aurora Glass desktop application'
+    depends=("aurora-maintenance-core=${pkgver}-${pkgrel}" 'vulkan-icd-loader' 'libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxi' 'libxrandr')
     cp -a "${AURORA_STAGE:?}/gui/." "${pkgdir}/"
 }

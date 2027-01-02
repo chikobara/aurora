@@ -234,6 +234,7 @@ fn pacman_package(desc: &str) -> Option<Package> {
         orphan: false,
         explicit,
         protected,
+        suggested: false,
         last_seen: None,
         category,
         reason: if explicit {
@@ -819,6 +820,7 @@ pub fn demo() -> Report {
                     explicit,
                     protected,
                     orphan,
+                    suggested: orphan,
                     last_seen: None,
                     category: category(name).into(),
                     reason: if orphan {

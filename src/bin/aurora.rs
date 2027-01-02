@@ -1,3 +1,5 @@
+#[path = "aurora/policy.rs"]
+mod policy;
 use anyhow::{Result, bail};
 use aurora::{
     cleanup,
@@ -7,6 +9,7 @@ use aurora::{
 use aurora::{client, commands, human, packages, state, storage};
 use clap::{Parser, Subcommand};
 use std::{
+    ffi::OsString,
     io::{self, IsTerminal, Write},
     path::PathBuf,
 };
@@ -54,6 +57,18 @@ enum Trash {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Review or change observation settings, thresholds and exceptions
+    Policy {
+        #[command(subcommand)]
+        command: policy::PolicyCommand,
+    },
+    /// List thumbnail candidates, or preview specific files before moving them to Trash
+    Thumbnails {
+        directory: PathBuf,
+        paths: Vec<PathBuf>,
+        #[arg(long, requires = "paths")]
+        apply: bool,
+    },
     /// Inventory packages through the shared session service
     Scan {
         #[arg(long,conflicts_with_all=["direct","latest"])]
@@ -66,6 +81,9 @@ enum Action {
         latest: bool,
         #[arg(long)]
         orphans: bool,
+        /// Only show review candidates based on dependency or usage evidence
+        #[arg(long)]
+        suggested: bool,
         /// Filter package names, ignoring case
         #[arg(short, long)]
         search: Option<String>,
@@ -120,6 +138,11 @@ enum Action {
     ImportHistory { file: PathBuf },
     /// Record one local process observation for Pacman packages (opt-in)
     Observe,
+    /// Run a command explicitly and record its package after a successful spawn
+    Launch {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<OsString>,
+    },
     /// Check a curated list of application settings under your home folder
     Leftovers,
     /// Read load and memory from Linux procfs
@@ -211,6 +234,7 @@ fn main() -> Result<()> {
             direct,
             latest,
             orphans,
+            suggested,
             search,
         } => {
             let mut r = if demo {
@@ -223,8 +247,11 @@ fn main() -> Result<()> {
                 client::scan()?
             };
             let term = search.unwrap_or_default().to_lowercase();
-            r.packages
-                .retain(|p| (!orphans || p.orphan) && p.name.to_lowercase().contains(&term));
+            r.packages.retain(|p| {
+                (!orphans || p.orphan)
+                    && (!suggested || p.suggested)
+                    && p.name.to_lowercase().contains(&term)
+            });
             if cli.json {
                 return print_json(&r);
             }
@@ -262,6 +289,50 @@ fn main() -> Result<()> {
             include,
             apply,
         } => review(packages, include, apply, cli.json)?,
+        Action::Policy { command } => policy::run(&command, cli.json)?,
+        Action::Thumbnails {
+            directory,
+            paths,
+            apply,
+        } => {
+            let root = std::path::absolute(directory)?;
+            let files = aurora::cache::cleanup_thumbnails(&root)?;
+            if paths.is_empty() {
+                if cli.json {
+                    return print_json(&files);
+                }
+                for f in files {
+                    println!("{} · {:?}", human(f.bytes), f.path);
+                }
+                return Ok(());
+            }
+            let paths: Vec<_> = paths.into_iter().map(|p| root.join(p)).collect();
+            if !paths.iter().all(|p| files.iter().any(|f| f.path == *p)) {
+                bail!("Select files from this thumbnail inventory");
+            }
+            let plan = cleanup::prepare_cache(&paths)?;
+            if cli.json {
+                if apply {
+                    bail!("Use interactive review without --json");
+                }
+                return print_json(&plan);
+            }
+            for item in &plan.items {
+                println!("Move to Trash · {:?} · {}", item.path, human(item.bytes));
+            }
+            if apply {
+                confirm("TRASH")?;
+                let result = cleanup::commit_cache(&plan)?;
+                println!(
+                    "Moved {} thumbnails to Trash. Session {}",
+                    result.moved.len(),
+                    result.session
+                );
+                for warning in result.skipped.iter().chain(result.warnings.iter()) {
+                    eprintln!("{warning:?}");
+                }
+            }
+        }
         Action::Cache => {
             let r = aurora::cache::review()?;
             if cli.json {
@@ -510,6 +581,29 @@ fn main() -> Result<()> {
             }
             println!("{count} packages observed. These observations cannot prove inactivity.");
         }
+        Action::Launch { command } => {
+            if cli.json {
+                bail!("Launch inherits the command's output and cannot use --json");
+            }
+            let (program, args) = command
+                .split_first()
+                .ok_or_else(|| anyhow::anyhow!("Missing command"))?;
+            let (mut child, recorded) = aurora::usage::launch(program, args)?;
+            match recorded {
+                Ok(true) => {
+                    eprintln!("Package launch recorded. Arguments and paths were not saved.")
+                }
+                Ok(false) => eprintln!("Launch completed without a matching package owner."),
+                Err(e) => eprintln!("Warning: launch observation could not be saved: {e:#}"),
+            }
+            let status = child.wait()?;
+            use std::os::unix::process::ExitStatusExt;
+            std::process::exit(
+                status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
+            );
+        }
         Action::Leftovers => {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -546,4 +640,30 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_preserves_child_arguments() {
+        let cli = Cli::try_parse_from([
+            "aurora",
+            "launch",
+            "--",
+            "example",
+            "--flag",
+            "two words",
+            "--json",
+        ])
+        .unwrap();
+        let Action::Launch { command } = cli.action else {
+            panic!("Expected launch")
+        };
+        assert_eq!(
+            command,
+            ["example", "--flag", "two words", "--json"].map(OsString::from)
+        );
+    }
 }

@@ -28,7 +28,7 @@ version=$(awk -F '"' '/^version = "/ { print $2; exit }' "$root/Cargo.toml")
 bin_dir=$(cd "$bin_dir" && pwd)
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
-for binary in aurora aurorad aurora-gtk; do
+for binary in aurora aurorad aurora-glass; do
     [[ -f "$bin_dir/$binary" && -x "$bin_dir/$binary" ]] || { echo "Missing executable: $binary" >&2; exit 1; }
 done
 tmp=$(mktemp -d)
@@ -38,7 +38,8 @@ mkdir -p "$stage/core/usr/bin" "$stage/core/usr/lib/systemd/user" \
     "$stage/gui/usr/bin" "$stage/gui/usr/share/applications" \
     "$stage/gui/usr/share/icons/hicolor/scalable/apps"
 install -m 755 "$bin_dir/aurora" "$bin_dir/aurorad" "$stage/core/usr/bin/"
-install -m 755 "$bin_dir/aurora-gtk" "$stage/gui/usr/bin/"
+install -m 755 "$bin_dir/aurora-glass" "$stage/gui/usr/bin/"
+install -Dm644 "$root/packaging/assets/aurora-tracking.desktop" "$stage/core/etc/xdg/autostart/aurora-tracking.desktop"
 install -m 644 "$root/packaging/assets/aurorad.service" "$stage/core/usr/lib/systemd/user/"
 install -m 644 "$root/packaging/assets/io.github.chikobara.Aurora.Desktop.desktop" "$stage/gui/usr/share/applications/"
 install -m 644 "$root/packaging/assets/io.github.chikobara.Aurora.Desktop.svg" "$stage/gui/usr/share/icons/hicolor/scalable/apps/"
@@ -82,10 +83,10 @@ CONTROL
                 depends=$(cd "$tmp" && dpkg-shlibdeps -O -e"$dir/usr/bin/aurora" -e"$dir/usr/bin/aurorad" | sed -n 's/^shlibs:Depends=//p')
                 desc='Aurora command-line tools and user service'
             else
-                depends=$(cd "$tmp" && dpkg-shlibdeps -O -e"$dir/usr/bin/aurora-gtk" | sed -n 's/^shlibs:Depends=//p')
+                depends=$(cd "$tmp" && dpkg-shlibdeps -O -e"$dir/usr/bin/aurora-glass" | sed -n 's/^shlibs:Depends=//p')
                 [[ -n "$depends" ]] || { echo 'Could not resolve GUI shared libraries' >&2; exit 1; }
-                depends="aurora-maintenance-core (= $version-$revision), $depends"
-                desc='Aurora GTK desktop application'
+                depends="aurora-maintenance-core (= $version-$revision), libvulkan1, libxkbcommon0, libwayland-client0, libx11-6, libxcursor1, libxi6, libxrandr2, $depends"
+                desc='Aurora Glass desktop application'
             fi
             [[ -n "$depends" ]] || { echo 'Could not resolve shared libraries' >&2; exit 1; }
             mkdir -p "$dir/DEBIAN"

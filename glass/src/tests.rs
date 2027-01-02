@@ -39,20 +39,35 @@ fn render_demo() {
     click(&mut h, &mut a, 205., 600.);
     assert_eq!(a.tab, 1);
     capture(&mut h, &mut a, "packages");
-    click(&mut h, &mut a, 220., 342.);
-    assert_eq!(a.detail, Some(1));
+    click(&mut h, &mut a, 220., 381.);
+    assert_eq!(a.entries[0][a.detail.unwrap()].name, "linux");
     click(&mut h, &mut a, 900., 136.);
     assert!(a.orphans);
     click(&mut h, &mut a, 546., 136.);
     h.step(&mut a, 0.05, &[Event::Text("lib".into())]);
     assert_eq!(a.query, "lib");
-    click(&mut h, &mut a, 599., 50.);
+    click(&mut h, &mut a, 484., 50.);
     assert!(!a.orphans && a.query.is_empty());
     assert_eq!(a.tab, 2);
     capture(&mut h, &mut a, "caches");
-    click(&mut h, &mut a, 675., 50.);
+    click(&mut h, &mut a, 560., 50.);
     assert_eq!(a.tab, 3);
     capture(&mut h, &mut a, "data");
+    for (i, name) in ["files", "activity", "rules"].into_iter().enumerate() {
+        click(&mut h, &mut a, 637. + 77. * i as f32, 52.);
+        assert_eq!(a.tab, i + 4);
+        capture(&mut h, &mut a, name);
+        if i == 0 {
+            for (j, sub) in ["copies", "photos", "trash"].iter().enumerate() {
+                click(&mut h, &mut a, 805. + 77. * j as f32, 140.);
+                capture(&mut h, &mut a, sub);
+            }
+        }
+    }
+    click(&mut h, &mut a, 930., 52.);
+    click(&mut h, &mut a, 1008., 52.);
+    assert!(a.solid && a.reduced);
+    capture(&mut h, &mut a, "solid");
 }
 
 #[test]
@@ -117,8 +132,8 @@ fn record_demo() {
             22 => vec![Event::PointerMoved(vec2(151., 385.))],
             101 => vec![Event::PointerMoved(vec2(204., 586.))],
             145 => vec![Event::PointerMoved(vec2(901., 136.))],
-            182 => vec![Event::PointerMoved(vec2(600., 51.))],
-            224 => vec![Event::PointerMoved(vec2(445., 51.))],
+            182 => vec![Event::PointerMoved(vec2(484., 51.))],
+            224 => vec![Event::PointerMoved(vec2(330., 51.))],
             27 | 113 | 152 | 187 | 230 => vec![Event::PointerDown],
             31 | 117 | 157 | 192 | 234 => vec![Event::PointerUp],
             _ => vec![],

@@ -2,7 +2,7 @@
 Type=Application
 Name=Aurora
 Comment=Review installed applications and local storage
-Exec=aurora-gtk
+Exec=aurora-glass
 Icon=io.github.chikobara.Aurora.Desktop
 Terminal=false
 Categories=System;Utility;

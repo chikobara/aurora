@@ -25,6 +25,7 @@ fn demo_scan() -> Scan {
             size: mib * 1024 * 1024,
             source: "demo".into(),
             orphan: true,
+            suggested: true,
             category: "Libraries".into(),
             reason: "Illustrative unused dependency".into(),
             ..Default::default()
@@ -84,7 +85,7 @@ pub fn scan(demo: bool) -> Result<Scan, String> {
         return Ok(demo_scan());
     }
     let mut warnings = Vec::new();
-    let packages = match aurora::state::live_scan() {
+    let packages = match aurora::client::scan().or_else(|_| aurora::state::live_scan()) {
         Ok(report) => report,
         Err(e) => {
             warnings.push(format!("Package scan unavailable: {e}"));

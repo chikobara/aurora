@@ -1,4 +1,9 @@
+mod actions;
+mod activity;
+mod cache_actions;
 mod data;
+mod files;
+mod policy;
 mod review;
 mod sky;
 use aurora::human;
@@ -10,11 +15,14 @@ use std::time::Duration;
 const WHITE: Color = Color::WHITE;
 const MINT: Color = Color::hex(0x74ffe2);
 const SOFT: Color = Color::hex(0xd0e2f4);
-const TABS: [(Icon, &str); 4] = [
+const TABS: [(Icon, &str); 7] = [
     (Icon::Home, "Overview"),
     (Icon::Grid, "Packages"),
     (Icon::Layers, "Caches"),
-    (Icon::Folder, "App data"),
+    (Icon::Window, "App data"),
+    (Icon::Folder, "Files"),
+    (Icon::Flash, "Activity"),
+    (Icon::Gear, "Rules"),
 ];
 const COLORS: [Color; 3] = [Color::hex(0x92c9ff), MINT, Color::hex(0xd4b2ff)];
 
@@ -24,6 +32,8 @@ struct Aurora {
     tab: usize,
     query: String,
     orphans: bool,
+    suggested: bool,
+    cache_actions: cache_actions::CacheActions,
     disk: Option<(u64, u64)>,
     scan: Option<data::Scan>,
     entries: [Vec<review::Entry>; 3],
@@ -32,6 +42,11 @@ struct Aurora {
     began: f64,
     detail: Option<usize>,
     reduced: bool,
+    solid: bool,
+    policy: policy::Policy,
+    files: files::Files,
+    activity: activity::Activity,
+    actions: actions::Actions,
 }
 impl Aurora {
     fn new(demo: bool) -> Self {
@@ -41,6 +56,8 @@ impl Aurora {
             tab: 0,
             query: String::new(),
             orphans: false,
+            suggested: false,
+            cache_actions: Default::default(),
             disk: data::disk(demo),
             scan: None,
             entries: Default::default(),
@@ -49,10 +66,15 @@ impl Aurora {
             began: 0.,
             detail: None,
             reduced: false,
+            solid: false,
+            policy: Default::default(),
+            files: Default::default(),
+            activity: Default::default(),
+            actions: Default::default(),
         }
     }
     fn start(&mut self, time: f64) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.actions.busy() {
             return;
         }
         self.error = None;
@@ -74,6 +96,8 @@ impl Aurora {
         }
         match rx.try_recv() {
             Ok(Ok(scan)) => {
+                self.actions.reset();
+                self.disk = data::disk(self.demo);
                 self.entries = review::index(&scan);
                 self.scan = Some(scan);
                 self.detail = None;
@@ -87,11 +111,15 @@ impl Aurora {
         self.pending = None;
     }
     fn navigate(&mut self, tab: usize, time: f64) {
+        if tab == 6 {
+            self.policy = Default::default();
+        }
         self.tab = tab;
         self.query.clear();
         self.orphans = false;
+        self.suggested = false;
         self.detail = None;
-        if tab != 0 && self.scan.is_none() {
+        if (1..=3).contains(&tab) && self.scan.is_none() {
             self.start(time);
         }
     }
@@ -240,10 +268,15 @@ impl App for Aurora {
         self.sky = sky::bake(ctx);
     }
     fn images_lost(&mut self, ctx: &mut Context) {
+        self.files.images_lost();
         self.sky = sky::bake(ctx);
     }
     fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
         self.poll(ctx);
+        if self.actions.poll(ctx) {
+            self.start(ctx.time);
+        }
+        ctx.theme.reduce_transparency = self.solid;
         ctx.theme.reduce_motion = self.reduced;
         let screen = ctx.screen;
         let (w, h) = (screen.width(), screen.height());
@@ -261,47 +294,65 @@ impl App for Aurora {
         let x = (w * 0.062).max((w - 1220.) * 0.5);
         let width = w - x * 2.;
         let old = self.tab;
+        if ctx.input.modifiers.ctrl {
+            if ctx.input.key_once(rust_glass::input::Key::Enter) && self.tab == 0
+                || ctx.input.key_once(rust_glass::input::Key::Char('r')) && self.tab <= 3
+            {
+                self.start(ctx.time);
+            }
+            for (i, key) in "1234567".chars().enumerate() {
+                if ctx.input.key_once(rust_glass::input::Key::Char(key)) {
+                    self.tab = i;
+                }
+            }
+        }
         TabBar::new(&mut self.tab, &TABS)
-            .max_width((w - 420.).clamp(355., 490.))
+            .max_width((width - 318.).clamp(462., 620.))
             .show_at(ctx, Id::new("tools"), vec2(w / 2., 54.));
         if old != self.tab {
             self.navigate(self.tab, ctx.time);
         }
         region(ctx, "aurora", screen, |ui| {
             logo(ui, vec2(x, 43.));
-            if self.demo {
-                label(
-                    ui,
-                    vec2(w - x - 157., 45.),
-                    "Demo",
-                    14.,
-                    Weight::Medium,
-                    SOFT,
-                    70.,
+            for (i, title) in [
+                if self.solid { "Solid" } else { "Glass" },
+                if self.reduced { "Still" } else { "Motion" },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui.in_rect(
+                    ("appearance", i),
+                    rect(w - x - 153. + 78. * i as f32, 35., 76., 46.),
+                    |ui| {
+                        if ui.add(Button::new(title).clear().width(76.)).clicked() {
+                            if i == 0 {
+                                self.solid = !self.solid;
+                            } else {
+                                self.reduced = !self.reduced;
+                            }
+                        }
+                    },
                 );
             }
-            ui.in_rect("settings", rect(w - x - 98., 35., 104., 46.), |ui| {
-                if ui
-                    .add(
-                        Button::new(if self.reduced {
-                            "Motion off"
-                        } else {
-                            "Motion on"
-                        })
-                        .clear()
-                        .width(100.),
-                    )
-                    .clicked()
-                {
-                    self.reduced = !self.reduced;
-                }
-            });
+            if self.demo {
+                label(ui, vec2(x + 44., 73.), "DEMO", 10., Weight::Bold, MINT, 78.);
+            }
             if self.tab == 0 {
                 self.home(ui, x, width, h);
             }
         });
-        if self.tab != 0 {
-            self.review(ctx, rect(x, 116., width, h - 151.));
+        let area = rect(x, 116., width, h - 151.);
+        match self.tab {
+            1..=3 => self.review(ctx, area),
+            4 => self.files.show(ctx, area, self.demo),
+            5 => self.activity.show(ctx, area, self.demo),
+            6 => {
+                if self.policy.show(ctx, area, self.demo) {
+                    self.start(ctx.time);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -489,7 +540,7 @@ impl Aurora {
             vec2(x + width - 235., y),
             self.error
                 .as_deref()
-                .unwrap_or("Read-only   ·   No automatic changes"),
+                .unwrap_or("Changes require your review"),
             13.,
             Weight::Medium,
             SOFT,
@@ -503,7 +554,7 @@ fn main() -> Result<(), String> {
         Options {
             title: "Aurora Glass".into(),
             size: (1120., 760.),
-            min_size: Some((820., 620.)),
+            min_size: Some((920., 680.)),
             ..Default::default()
         },
         Aurora::new(demo),

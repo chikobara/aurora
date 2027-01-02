@@ -730,7 +730,9 @@ fn read_session(home: &Path, trash: &Path, session: &str) -> Result<(SessionReco
                 bail!("invalid trash name");
             }
             let original = PathBuf::from(v["source"].as_str().context("missing original path")?);
-            if !safe_path(&original, home, trash) {
+            if !(safe_path(&original, home, trash)
+                || crate::cache::thumbnail_path(&original, home) && !original.starts_with(trash))
+            {
                 bail!("unsafe original path in journal");
             }
             if intents.insert(name.to_owned(), original).is_some() {
@@ -1299,5 +1301,242 @@ mod session_tests {
             fs::read(trash.join("aurora-sessions").join(stage_name).join("data")).unwrap(),
             b"example contents"
         );
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CacheItem {
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CachePlan {
+    pub items: Vec<CacheItem>,
+    #[serde(skip)]
+    home: PathBuf,
+    #[serde(skip)]
+    trash: PathBuf,
+    #[serde(skip)]
+    stamps: Vec<Stamp>,
+    #[serde(skip)]
+    sealed: Vec<CacheItem>,
+}
+
+fn thumbnail_stamp(path: &Path, home: &Path, trash: &Path) -> Result<Stamp> {
+    if !crate::cache::thumbnail_path(path, home) || path.starts_with(trash) {
+        bail!("not a standard user thumbnail: {}", path.display());
+    }
+    let (_, mut file, stamp) = open_regular(path)?;
+    let meta = file.metadata()?;
+    if meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o022 != 0
+        || stamp.size > 64 * 1024 * 1024
+    {
+        bail!("thumbnail ownership, permissions or size is unsafe");
+    }
+    let mut magic = [0; 8];
+    file.read_exact(&mut magic)?;
+    if magic != *b"\x89PNG\r\n\x1a\n" || Stamp::of(&file.metadata()?)? != stamp {
+        bail!("thumbnail is invalid or changed");
+    }
+    Ok(stamp)
+}
+fn prepare_cache_at(home: &Path, trash: &Path, paths: &[PathBuf]) -> Result<CachePlan> {
+    if paths.is_empty() || paths.len() > 1000 {
+        bail!("select between 1 and 1000 thumbnails");
+    }
+    if !trash.starts_with(home) || paths.iter().collect::<HashSet<_>>().len() != paths.len() {
+        bail!("invalid Trash location or duplicate selection");
+    }
+    let mut items = vec![];
+    let mut stamps = vec![];
+    for path in paths {
+        let stamp = thumbnail_stamp(path, home, trash)?;
+        items.push(CacheItem {
+            path: path.clone(),
+            bytes: stamp.size,
+        });
+        stamps.push(stamp);
+    }
+    Ok(CachePlan {
+        sealed: items.clone(),
+        items,
+        home: home.into(),
+        trash: trash.into(),
+        stamps,
+    })
+}
+
+/// Prepare a read-only preview of explicitly selected standard thumbnail files.
+pub fn prepare_cache(paths: &[PathBuf]) -> Result<CachePlan> {
+    let (home, trash) = locations()?;
+    prepare_cache_at(&home, &trash, paths)
+}
+
+/// Move only the unchanged, explicitly selected thumbnails to a managed Trash session.
+pub fn commit_cache(plan: &CachePlan) -> Result<Outcome> {
+    let paths: Vec<_> = plan.items.iter().map(|i| i.path.clone()).collect();
+    let fresh = prepare_cache_at(&plan.home, &plan.trash, &paths)?;
+    if fresh.stamps != plan.stamps || plan.items != plan.sealed {
+        bail!("Thumbnails changed since preview; prepare a new plan");
+    }
+    let _trash = private_dir(&plan.trash)?;
+    let files = private_dir(&plan.trash.join("files"))?;
+    let info = private_dir(&plan.trash.join("info"))?;
+    let sessions = private_dir(&plan.trash.join("aurora-sessions"))?;
+    let session = session_id();
+    let mut log = create_journal(&sessions, &format!("{session}.jsonl"))?;
+    journal(
+        &mut log,
+        serde_json::json!({"event":"session", "session":session}),
+    )?;
+    sync_dir(&sessions)?;
+    let mut result = Outcome {
+        moved: vec![],
+        skipped: vec![],
+        warnings: vec![],
+        session,
+    };
+    for (index, item) in plan.items.iter().enumerate() {
+        let name = format!("aurora-{}-{index}", result.session);
+        let info_name = format!("{name}.trashinfo");
+        let attempt = (|| -> Result<bool> {
+            let expected = plan.stamps[index];
+            if thumbnail_stamp(&item.path, &plan.home, &plan.trash)? != expected {
+                bail!("thumbnail changed since preview");
+            }
+            let (parent, _, stamp) = open_regular(&item.path)?;
+            if stamp != expected {
+                bail!("thumbnail changed before move");
+            }
+            journal(
+                &mut log,
+                serde_json::json!({"event":"intent", "source":item.path, "trash_name":name}),
+            )?;
+            let data = format!(
+                "[Trash Info]\nPath={}\nDeletionDate={}\n",
+                uri_path(&item.path),
+                deletion_date()?
+            );
+            create_file(&info, &info_name, data.as_bytes())?;
+            if let Err(e) = sync_dir(&info) {
+                unlink_own(&info, &info_name);
+                return Err(e);
+            }
+            let source = item.path.file_name().context("missing filename")?;
+            if let Err(e) = rename_no_replace(&parent, source, &files, OsStr::new(&name)) {
+                unlink_own(&info, &info_name);
+                return Err(e);
+            }
+            let verified = (|| -> Result<(Stamp, Stamp)> {
+                let staged = file_at(&files, OsStr::new(&name))?;
+                let data_stamp = Stamp::of(&staged.metadata()?)?;
+                if !same_after_rename(data_stamp, expected) {
+                    bail!("staged thumbnail changed");
+                }
+                let (_, info_stamp) = checked_file(&info, &info_name)?;
+                Ok((data_stamp, info_stamp))
+            })();
+            let (data_stamp, info_stamp) = match verified {
+                Ok(s) => s,
+                Err(e) => {
+                    if rename_no_replace(&files, OsStr::new(&name), &parent, source).is_ok() {
+                        unlink_own(&info, &info_name);
+                        bail!("verification failed ({e:#}); original path restored");
+                    }
+                    result.warnings.push(format!(
+                        "{}: verification and rollback failed ({e:#}); inspect session {}",
+                        item.path.display(),
+                        result.session
+                    ));
+                    return Ok(true);
+                }
+            };
+            if let Err(e) = sync_dir(&files).and_then(|_| sync_dir(&parent)) {
+                result.warnings.push(format!(
+                    "{}: directory sync failed: {e}",
+                    item.path.display()
+                ));
+            }
+            if let Err(e) = journal(
+                &mut log,
+                serde_json::json!({"event":"moved", "source":item.path,
+                "trash_name":name, "data_stamp":data_stamp, "info_stamp":info_stamp}),
+            ) {
+                result.warnings.push(format!(
+                    "{}: moved but journal update failed: {e}",
+                    item.path.display()
+                ));
+            }
+            Ok(true)
+        })();
+        match attempt {
+            Ok(true) => result.moved.push(item.path.clone()),
+            Ok(false) => (),
+            Err(e) => result
+                .skipped
+                .push(format!("{}: {e:#}", item.path.display())),
+        }
+    }
+    if let Err(e) = journal(
+        &mut log,
+        serde_json::json!({"event":"complete", "moved":result.moved, "skipped":result.skipped, "warnings":result.warnings}),
+    ) {
+        result
+            .warnings
+            .push(format!("Could not finish session journal: {e}"));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::*;
+    use std::fs;
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".cache/thumbnails/normal");
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("0123456789abcdef0123456789abcdef.png");
+        let b = dir.join("abcdef0123456789abcdef0123456789.png");
+        fs::write(&a, b"\x89PNG\r\n\x1a\nfirst").unwrap();
+        fs::write(&b, b"\x89PNG\r\n\x1a\nsecond").unwrap();
+        let trash = home.path().join(".local/share/Trash");
+        (home, a, b, trash)
+    }
+
+    #[test]
+    fn selected_thumbnail_round_trip() {
+        let (home, a, b, trash) = fixture();
+        let p = prepare_cache_at(home.path(), &trash, std::slice::from_ref(&a)).unwrap();
+        assert!(a.exists() && b.exists() && !trash.exists());
+        let outcome = commit_cache(&p).unwrap();
+        assert_eq!(outcome.moved, vec![a.clone()]);
+        assert!(outcome.skipped.is_empty());
+        assert!(!a.exists() && b.exists());
+        let (records, _) = read_session(home.path(), &trash, &outcome.session).unwrap();
+        assert_eq!(records.len(), 1);
+        let id = records[0].0.id.clone();
+        let restore_plan =
+            prepare_session_at(home.path(), &trash, &outcome.session, &[id]).unwrap();
+        assert_eq!(restore(&restore_plan).unwrap(), 1);
+        assert!(a.exists() && b.exists());
+    }
+
+    #[test]
+    fn stale_and_unexpected_files_are_rejected() {
+        let (home, a, b, trash) = fixture();
+        let mut p = prepare_cache_at(home.path(), &trash, std::slice::from_ref(&a)).unwrap();
+        p.items[0].path = b.clone();
+        assert!(commit_cache(&p).is_err());
+        let p = prepare_cache_at(home.path(), &trash, std::slice::from_ref(&a)).unwrap();
+        fs::write(&a, b"changed").unwrap();
+        assert!(commit_cache(&p).is_err());
+        assert!(a.exists() && b.exists() && !trash.exists());
+        let other = home.path().join(".cache/thumbnails/normal/unexpected.png");
+        fs::write(&other, b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(prepare_cache_at(home.path(), &trash, &[other]).is_err());
     }
 }

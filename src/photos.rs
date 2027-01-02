@@ -301,3 +301,139 @@ mod tests {
         assert!(review(&link).is_err());
     }
 }
+
+/// Bounded, read-only display thumbnail. Pixels are tightly packed RGBA.
+pub struct Preview {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+fn preview_parent(path: &Path) -> Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+    let parent = path.parent().context("missing image parent")?;
+    if !parent.is_absolute() {
+        bail!("absolute image path required");
+    }
+    let raw = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    for part in parent.components() {
+        match part {
+            Component::RootDir => (),
+            Component::Normal(name) => {
+                let name = CString::new(name.as_bytes())?;
+                let raw = unsafe {
+                    libc::openat(
+                        fd.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if raw < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            }
+            _ => bail!("non-canonical image path"),
+        }
+    }
+    Ok(fd)
+}
+
+/// Decode one local image for display. No symlink components are followed.
+/// Limits bound input size, decoder allocation and the returned pixel buffer.
+pub fn preview(path: &Path) -> Result<Preview> {
+    use std::ffi::CString;
+    use std::io::{Seek, SeekFrom};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let format = match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "png" => ImageFormat::Png,
+        _ => bail!("only JPEG and PNG previews are supported"),
+    };
+    let parent = preview_parent(path)?;
+    let name = CString::new(path.file_name().context("missing image name")?.as_bytes())?;
+    let raw = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut file = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        bail!("image exceeds preview limits or is not a regular file");
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    let mut reader = ImageReader::with_format(BufReader::new(&file), format);
+    reader.limits(limits.clone());
+    let (w, h) = reader.into_dimensions()?;
+    if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
+        bail!("image dimensions exceed preview limits");
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = ImageReader::with_format(BufReader::new(&file), format);
+    reader.limits(limits);
+    let image = reader.decode()?.thumbnail(240, 160).to_rgba8();
+    let after = file.metadata()?;
+    if meta.dev() != after.dev()
+        || meta.ino() != after.ino()
+        || meta.len() != after.len()
+        || meta.mtime() != after.mtime()
+        || meta.mtime_nsec() != after.mtime_nsec()
+        || meta.ctime() != after.ctime()
+        || meta.ctime_nsec() != after.ctime_nsec()
+    {
+        bail!("image changed during preview");
+    }
+    Ok(Preview {
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
+    })
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    #[test]
+    fn bounded_preview_and_link_rejection() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("photo.png");
+        image::RgbImage::new(800, 600).save(&path).unwrap();
+        let p = preview(&path).unwrap();
+        assert!(p.width <= 240 && p.height <= 160);
+        assert_eq!(p.rgba.len(), (p.width * p.height * 4) as usize);
+        let link = temp.path().join("link.png");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(preview(&link).is_err());
+        let dir = temp.path().join("dir");
+        std::os::unix::fs::symlink(temp.path(), &dir).unwrap();
+        assert!(preview(&dir.join("photo.png")).is_err());
+    }
+}

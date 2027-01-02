@@ -27,52 +27,153 @@ fn can_execute(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn package_owner(path: &Path) -> Option<String> {
-    let pacman = Command::new("/usr/bin/pacman")
-        .args(["-Qqo", "--"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok();
-    if let Some(out) = pacman.filter(|o| o.status.success()) {
-        let owner = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !owner.is_empty() && !owner.contains('\n') {
-            return Some(owner);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Owner {
+    pub source: &'static str,
+    pub name: String,
+}
+
+fn valid_owner(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@._+-:".contains(&b))
+}
+
+// Debian's package database can retain /bin names on usrmerged systems.
+// Only treat aliases as equivalent when their parent directories resolve alike.
+fn path_aliases(path: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![path.to_owned()];
+    for (from, to) in [
+        ("/usr/bin", "/bin"),
+        ("/bin", "/usr/bin"),
+        ("/usr/sbin", "/sbin"),
+        ("/sbin", "/usr/sbin"),
+    ] {
+        if path.parent() == Some(Path::new(from))
+            && Path::new(from)
+                .canonicalize()
+                .ok()
+                .zip(Path::new(to).canonicalize().ok())
+                .is_some_and(|(a, b)| a == b)
+            && let Some(name) = path.file_name()
+        {
+            paths.push(Path::new(to).join(name));
         }
     }
-    let dpkg = Command::new("/usr/bin/dpkg-query")
-        .args(["-S", "--"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok();
-    if let Some(out) = dpkg.filter(|o| o.status.success()) {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let owners: std::collections::BTreeSet<_> = text
-            .lines()
-            .filter_map(|line| {
-                let (owner, file) = line.rsplit_once(": ")?;
-                (Path::new(file) == path && !owner.contains(' ')).then_some(owner)
-            })
-            .collect();
-        if owners.len() == 1 {
-            return owners.first().map(|s| (*s).to_owned());
-        }
-    }
-    let rpm = Command::new("/usr/bin/rpm")
-        .args(["-qf", "--qf", "%{NAME}.%{ARCH}\n", "--"])
-        .arg(path)
+    paths
+}
+
+fn dpkg_owner(output: &str, paths: &[PathBuf]) -> Option<String> {
+    let owners: std::collections::BTreeSet<_> = output
+        .lines()
+        .filter_map(|line| {
+            let (owner, file) = line.rsplit_once(": ")?;
+            (paths.iter().any(|p| p == Path::new(file)) && valid_owner(owner)).then_some(owner)
+        })
+        .collect();
+    (owners.len() == 1).then(|| (*owners.first().unwrap()).to_owned())
+}
+
+fn output_for(program: &str, args: &[&str], paths: &[PathBuf]) -> Option<String> {
+    let out = Command::new(program)
+        .args(args)
+        .args(paths)
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    if !rpm.status.success() {
-        return None;
+    // dpkg-query may return failure when one of the aliases is absent.
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub(crate) fn dpkg_owners(paths: &[PathBuf]) -> std::collections::HashMap<PathBuf, Owner> {
+    let mut result = std::collections::HashMap::new();
+    for batch in paths.chunks(64) {
+        let aliases: Vec<_> = batch.iter().map(|p| path_aliases(p)).collect();
+        let queries: Vec<_> = aliases.iter().flatten().cloned().collect();
+        let Some(output) = output_for("/usr/bin/dpkg-query", &["-S", "--"], &queries) else {
+            continue;
+        };
+        for (path, aliases) in batch.iter().zip(aliases) {
+            if let Some(name) = dpkg_owner(&output, &aliases) {
+                result.insert(
+                    path.clone(),
+                    Owner {
+                        source: "dpkg",
+                        name,
+                    },
+                );
+            }
+        }
     }
-    let owner = String::from_utf8_lossy(&rpm.stdout).trim().to_owned();
-    (!owner.is_empty() && !owner.contains('\n')).then_some(owner)
+    result
+}
+
+pub(crate) fn owner_for(path: &Path) -> Option<Owner> {
+    let paths = path_aliases(path);
+    if Path::new("/var/lib/pacman/local").is_dir() {
+        for p in &paths {
+            let out = output_for("/usr/bin/pacman", &["-Qqo", "--"], std::slice::from_ref(p))?;
+            let name = out.trim();
+            if valid_owner(name) {
+                return Some(Owner {
+                    source: "pacman",
+                    name: name.into(),
+                });
+            }
+        }
+    }
+    if Path::new("/var/lib/dpkg/status").is_file() {
+        let out = output_for("/usr/bin/dpkg-query", &["-S", "--"], &paths)?;
+        if let Some(name) = dpkg_owner(&out, &paths) {
+            return Some(Owner {
+                source: "dpkg",
+                name,
+            });
+        }
+    }
+    if Path::new("/usr/lib/sysimage/rpm").exists() || Path::new("/var/lib/rpm").exists() {
+        for p in &paths {
+            let out = output_for(
+                "/usr/bin/rpm",
+                &["-qf", "--qf", "%{NAME}.%{ARCH}\n", "--"],
+                std::slice::from_ref(p),
+            )?;
+            let name = out.trim();
+            if valid_owner(name) {
+                return Some(Owner {
+                    source: "dnf",
+                    name: name.into(),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn package_owner(path: &Path) -> Option<String> {
+    owner_for(path).map(|owner| owner.name)
+}
+
+/// Resolve an explicitly requested executable without invoking a shell.
+pub fn resolve(command: &std::ffi::OsStr) -> Result<PathBuf> {
+    let path = Path::new(command);
+    let candidates: Vec<PathBuf> = if command.as_bytes().contains(&b'/') {
+        vec![std::path::absolute(path)?]
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join(path))
+            .collect()
+    };
+    candidates
+        .into_iter()
+        .find(|p| p.is_file() && can_execute(p))
+        .map(std::path::absolute)
+        .transpose()?
+        .context("Executable not found or unavailable")
 }
 
 fn inspect_paths<I, F>(command: &str, paths: I, owner: F) -> Result<Vec<Installation>>
@@ -187,5 +288,19 @@ mod tests {
     fn rejects_paths() {
         assert!(inspect_paths("../tool", Vec::new(), |_| None).is_err());
         assert!(inspect_paths("", Vec::new(), |_| None).is_err());
+    }
+
+    #[test]
+    fn dpkg_matches_exact_paths_and_rejects_ambiguous_owners() {
+        let paths = vec![PathBuf::from("/bin/tool"), PathBuf::from("/usr/bin/tool")];
+        assert_eq!(
+            dpkg_owner("tool:amd64: /bin/tool\nother: /bin/tools", &paths).as_deref(),
+            Some("tool:amd64")
+        );
+        assert_eq!(
+            dpkg_owner("one: /bin/tool\ntwo: /usr/bin/tool", &paths),
+            None
+        );
+        assert_eq!(dpkg_owner("one, two: /bin/tool", &paths), None);
     }
 }
